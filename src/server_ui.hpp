@@ -1577,7 +1577,7 @@ table.swap-table tbody tr:hover td { background: color-mix(in srgb, var(--muted)
   <aside class="sidebar" id="sidebar">
     <div class="sidebar-header">
       <a class="brand-link" href="#/playground" title="ember">
-        <img class="brand-logo" src="icon.svg" alt="ember" />
+        <img class="brand-logo" src="logo.svg" alt="ember" />
         <img class="brand-mark" src="icon.svg" alt="ember" />
       </a>
       <span class="status-dot" id="brandDot" title="Server Online"></span>

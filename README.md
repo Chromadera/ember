@@ -1,4 +1,4 @@
-<img src="assets/icon.svg" width="72" height="72" alt="Ember">
+<img src="assets/ember-logo.svg" width="240" alt="Ember">
 
 # Ember (`0.2.0-beta.1`)
 
