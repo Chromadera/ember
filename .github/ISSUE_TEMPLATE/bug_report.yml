@@ -1,0 +1,57 @@
+name: Bug Report
+description: Report a crash, GPU fault, accuracy mismatch, performance regression, or API issue in Ember
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear, concise description of the bug and what you expected instead.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Ember version
+      description: Output of `ember-cli --version` or `ember-server --version` (plus commit SHA if built from git).
+      placeholder: "ember-server 0.1.0-beta.1 (gfx1100)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Hardware & ROCm environment
+      description: GPU model (e.g. RX 7900 XTX, RX 9070 XT, Strix Halo), VRAM, `amd-smi` / `hipcc --version`, CPU, system RAM, OS/kernel.
+      placeholder: |
+        - GPU: RX 7900 XTX (24 GiB, gfx1100) / RX 9070 XT (16 GiB, gfx1201)
+        - ROCm: 7.2+ / 10.x (`hipcc --version`)
+        - CPU / RAM: Ryzen 7 7800X3D, 64 GiB DDR5
+        - OS / Kernel: Ubuntu 24.04 / Linux
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact command & flags
+      description: Full `ember-cli` / `ember-server` command line (`--model`, `--kv-type`, `--kv-tier`, `--max-ctx`, `--slots`, `--mtp`, `--dflash2`, `--mmproj`, `--prefix-cache-dir`, etc.) and client request options.
+      render: bash
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal prompt, `curl` request, or test binary output that reproduces the issue.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / output
+      description: Output from `ember-server` / `ember-cli`, `/health`, `ember-inspect`, or `dmesg` GPU fault lines (if any).
+      render: text

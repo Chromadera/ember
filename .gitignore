@@ -1,0 +1,24 @@
+build*/
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.rocprofv3/
+# compiler temporaries (hipcc -save-temps etc.)
+*.o
+*.bc
+*.hipi
+*.hipfb
+*.hipfb.*
+*-hip-amdgcn-*
+outputs/
+# local secrets, model weights, caches, logs
+.env
+.env.*
+*.gguf
+*.fitq
+*.embkv
+*.safetensors
+*.log
+core
+.DS_Store

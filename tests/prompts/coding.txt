@@ -1,0 +1,1 @@
+Write a complete, thread-safe lock-free SPSC ring buffer in C++20 with power-of-two capacity, cache-line padding to prevent false sharing, and acquire/release memory ordering. Explain each memory-order choice briefly.

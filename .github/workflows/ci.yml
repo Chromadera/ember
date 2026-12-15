@@ -1,0 +1,73 @@
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  cpu-tests:
+    name: CPU build + tests (no GPU)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ python3 python3-pip
+          cmake --version
+          g++ --version
+
+      - name: Configure (CPU only)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DEMBER_ENABLE_HIP=OFF
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Version strings & install smoke
+        run: |
+          ./build/ember-inspect --version
+          cmake --install build --prefix /tmp/ember-install
+          /tmp/ember-install/bin/ember-inspect --version
+
+  format-audit:
+    name: Release hygiene
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Required public files
+        run: |
+          set -e
+          for f in LICENSE THIRD_PARTY_NOTICES.md README.md CONTRIBUTING.md CHANGELOG.md \
+                   docs/BUILD.md docs/QUANTIZATION.md; do
+            test -f "$f" || { echo "missing $f"; exit 1; }
+          done
+          echo "public release files present"
+      - name: Script syntax & permissions
+        run: |
+          set -e
+          test -x scripts/quantize_mmproj_fp8.py
+          test -x scripts/check_dispatch_tables.sh
+          test -x scripts/spill_audit.sh
+          test -x scripts/bench.sh
+          python3 -m py_compile scripts/quantize_mmproj_fp8.py
+          ./scripts/check_dispatch_tables.sh
+      - name: No private material or machine-local leaks
+        run: |
+          set -e
+          for d in _private bench/micro scripts/node scripts/salad ref/tools deploy/salad; do
+            if [ -e "$d" ]; then echo "private path leaked: $d"; exit 1; fi
+          done
+          if git grep -nE '(/home/sopdet|/mnt/windows/Users/|/tmp/opencode|sopdet-System-Product-Name|/data/venvs/ember|AGENTS\.md)' -- . ':!.github/workflows/ci.yml'; then
+            echo "machine-local or internal reference found in tracked files"
+            exit 1
+          fi
+          echo "no private paths or local leaks"

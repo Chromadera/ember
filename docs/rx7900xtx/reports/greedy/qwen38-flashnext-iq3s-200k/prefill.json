@@ -1,0 +1,309 @@
+{
+  "schema": 2,
+  "betterbench_version": "26.12.1.1",
+  "corpus_version": "1.0",
+  "config": {
+    "temperature": 0.7,
+    "top_p": 0.95,
+    "top_k": 20,
+    "seed": null,
+    "greedy": true,
+    "warmup": 1,
+    "runs_per_category": 5,
+    "unique_nonce": true,
+    "run_single_stream": false,
+    "concurrency_levels": [
+      1,
+      2,
+      4
+    ],
+    "concurrency_requests": 48,
+    "run_concurrency": false,
+    "run_prefill": true,
+    "prefill_depths": [
+      2000,
+      8000,
+      16000,
+      32000,
+      64000,
+      131072,
+      199000
+    ],
+    "prefill_runs": 2,
+    "prefill_warmup": 1,
+    "prefill_max_tokens": 16,
+    "prefill_ctx_margin": 512,
+    "max_model_len": 200000,
+    "weights": {
+      "code": 0.3,
+      "reasoning": 0.2,
+      "prose": 0.15,
+      "json": 0.15,
+      "file_edit": 0.1,
+      "summarization": 0.1
+    },
+    "conf": 0.95,
+    "target_mde_pct": 1.0,
+    "ab_max_pairs": 200,
+    "ab_min_pairs": 12,
+    "timeout_s": 900.0
+  },
+  "env": {
+    "timestamp": "2026-12-15T15:05:21+0100",
+    "host": "rx7900xtx-linux-host",
+    "os": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
+    "python": "3.14.4",
+    "endpoint": "http://127.0.0.1:17777/v1",
+    "model": "ember-qwen38-iq3s",
+    "cpu": {
+      "model": "AMD Ryzen 7 7800X3D 8-Core Processor",
+      "logical_cpus": 16
+    },
+    "memory_bytes": 65432948736,
+    "gpu": {
+      "models": [
+        "Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [Radeon RX 7900 XT/7900 XTX/7900 GRE/7900M] (rev c8)",
+        "Advanced Micro Devices, Inc. [AMD/ATI] Raphael (rev cb)"
+      ]
+    },
+    "categories": [],
+    "notes": {
+      "phase": "prefill",
+      "quant": "qwen38-iq3s",
+      "kv": "nvfp4",
+      "ctx": "200000",
+      "slots": "4",
+      "vision": "off",
+      "prefix": "off",
+      "spec": "off",
+      "kv_tier": "auto",
+      "build": "1a9060e"
+    },
+    "corpus_hash": "44136fa355b3678a",
+    "max_model_len": 200000
+  },
+  "prefill": [
+    {
+      "target_depth": 2000,
+      "prompt_tokens": [
+        1556,
+        1576
+      ],
+      "ttft_ms": [
+        1876.4882979994582,
+        1901.8376119984168
+      ],
+      "pp_tps": [
+        829.2084750322538,
+        828.6722220957485
+      ],
+      "tokens_per_update": [
+        1.0666666666666667,
+        1.0666666666666667
+      ],
+      "cached_tokens": [
+        0,
+        0
+      ],
+      "batched_runs": 0
+    },
+    {
+      "target_depth": 8000,
+      "prompt_tokens": [
+        5954,
+        5960
+      ],
+      "ttft_ms": [
+        5375.415129999965,
+        5040.7505790008145
+      ],
+      "pp_tps": [
+        1107.6353836880387,
+        1182.3635997441875
+      ],
+      "tokens_per_update": [
+        1.0666666666666667,
+        1.0666666666666667
+      ],
+      "cached_tokens": [
+        0,
+        0
+      ],
+      "batched_runs": 0
+    },
+    {
+      "target_depth": 16000,
+      "prompt_tokens": [
+        11873,
+        11890
+      ],
+      "ttft_ms": [
+        8457.287536999502,
+        8223.078841998358
+      ],
+      "pp_tps": [
+        1403.8780103026193,
+        1445.9304390070172
+      ],
+      "tokens_per_update": [
+        1.0666666666666667,
+        1.0666666666666667
+      ],
+      "cached_tokens": [
+        0,
+        0
+      ],
+      "batched_runs": 0
+    },
+    {
+      "target_depth": 32000,
+      "prompt_tokens": [
+        23580,
+        23473
+      ],
+      "ttft_ms": [
+        16730.89458600043,
+        17359.78042900024
+      ],
+      "pp_tps": [
+        1409.368750654287,
+        1352.1484385129304
+      ],
+      "tokens_per_update": [
+        1.0666666666666667,
+        1.0666666666666667
+      ],
+      "cached_tokens": [
+        0,
+        0
+      ],
+      "batched_runs": 0
+    },
+    {
+      "target_depth": 64000,
+      "prompt_tokens": [
+        46988,
+        47241
+      ],
+      "ttft_ms": [
+        33382.39496499955,
+        33623.89261300086
+      ],
+      "pp_tps": [
+        1407.5682721166509,
+        1404.9830739030497
+      ],
+      "tokens_per_update": [
+        1.0666666666666667,
+        1.0666666666666667
+      ],
+      "cached_tokens": [
+        0,
+        0
+      ],
+      "batched_runs": 0
+    },
+    {
+      "target_depth": 131072,
+      "prompt_tokens": [
+        96108,
+        96622
+      ],
+      "ttft_ms": [
+        73181.73539100098,
+        73724.15075299978
+      ],
+      "pp_tps": [
+        1313.2785043495733,
+        1310.588172439118
+      ],
+      "tokens_per_update": [
+        1.0666666666666667,
+        1.0666666666666667
+      ],
+      "cached_tokens": [
+        0,
+        0
+      ],
+      "batched_runs": 0
+    },
+    {
+      "target_depth": 199000,
+      "prompt_tokens": [
+        146293,
+        146629
+      ],
+      "ttft_ms": [
+        114497.24371999946,
+        115168.86881800019
+      ],
+      "pp_tps": [
+        1277.6988794398962,
+        1273.165235578686
+      ],
+      "tokens_per_update": [
+        1.0666666666666667,
+        1.0666666666666667
+      ],
+      "cached_tokens": [
+        0,
+        0
+      ],
+      "batched_runs": 0
+    }
+  ],
+  "sample_gate": {
+    "rule": "n * min(pct, 100-pct) / 100 >= 5",
+    "under_sampled": [
+      {
+        "section": "prefill",
+        "key": 2000,
+        "metric": "pp_p99",
+        "n": 2,
+        "need": 500
+      },
+      {
+        "section": "prefill",
+        "key": 8000,
+        "metric": "pp_p99",
+        "n": 2,
+        "need": 500
+      },
+      {
+        "section": "prefill",
+        "key": 16000,
+        "metric": "pp_p99",
+        "n": 2,
+        "need": 500
+      },
+      {
+        "section": "prefill",
+        "key": 32000,
+        "metric": "pp_p99",
+        "n": 2,
+        "need": 500
+      },
+      {
+        "section": "prefill",
+        "key": 64000,
+        "metric": "pp_p99",
+        "n": 2,
+        "need": 500
+      },
+      {
+        "section": "prefill",
+        "key": 131072,
+        "metric": "pp_p99",
+        "n": 2,
+        "need": 500
+      },
+      {
+        "section": "prefill",
+        "key": 199000,
+        "metric": "pp_p99",
+        "n": 2,
+        "need": 500
+      }
+    ]
+  }
+}

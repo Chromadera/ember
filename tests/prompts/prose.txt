@@ -1,0 +1,1 @@
+Explain, step by step, why a memory-bandwidth-bound GPU inference engine is limited by the arithmetic intensity of its decode step, and what techniques can raise throughput without changing the model weights. Be precise and quantitative where possible.

@@ -1,0 +1,106 @@
+# Example llama-swap configuration for Ember (`ember-server` 0.2.0-beta.1).
+# Copy the desired entries into your llama-swap config.yaml and adjust binary/model paths.
+#
+# Notes:
+# - `${PORT}` is injected by llama-swap.
+# - `--max-ctx` is one shared KV pool budget across `--slots` (max 4 resident slots).
+# - `--prefix-cache-dir` persists turn-boundary KV+GDN+MTP `.embkv` snapshots across restarts.
+# - For 125B Flash-Next on 24 GB VRAM + 64 GB RAM, set `--prefix-cache-ram-mib 0` so
+#   prefix snapshots stream directly GPU <-> SSD without competing with cold experts.
+# - Speculative decoding (pick at most one):
+#   - Standalone MTP head: `--mtp-model /path/to/mtp.gguf` (use `--mtp` alone only if the
+#     GGUF itself embeds MTP weights).
+#   - DFlash2 drafter: `--dflash2 /path/to/dflash2` (add `--dflash2-codebooks-ram` if tight).
+# - Vision (`mmproj*.gguf` or embedded FITQ vision) is auto-detected and loaded elastically
+#   (0 MiB idle) in hybrid/tight VRAM; pass `--no-vision` for text-only serving.
+# - `--kv-tier host` requires mapped non-coherent host memory (falls back or throws on
+#   unsupported WSL2/APU stacks; `--kv-tier auto` selects automatically).
+# - If you enable `EMBER_API_KEY` / `--api-key`, configure llama-swap's health check header
+#   because `/health` also enforces API-key auth.
+
+models:
+  ember-qwen4-35b-a3b:
+    cmd: |
+      /usr/local/bin/ember-server
+      --model /path/to/models/qwen4-35b-a3b-nv4-q8dense.gguf
+      --model-alias ember-qwen4-35b-a3b
+      --host 127.0.0.1
+      --port ${PORT}
+      --kv-type nvfp4
+      --kv-tier auto
+      --max-ctx 262144
+      --prefill-chunk 2048
+      --slots 4
+      --mtp-model /path/to/models/qwen4-35b-mtp-fp8.gguf
+      --prefix-cache-dir /var/cache/ember/35b
+      --prefix-cache-ram-mib 2048
+      --prefix-cache-ssd-gib 32
+    checkEndpoint: /health
+    aliases:
+      - qwen4-35b-a3b
+      - qwen4-35b
+
+  ember-qwen4-35b-a3b-dflash2:
+    cmd: |
+      /usr/local/bin/ember-server
+      --model /path/to/models/qwen4-35b-a3b-nv4-q8dense.gguf
+      --model-alias ember-qwen4-35b-a3b-dflash2
+      --host 127.0.0.1
+      --port ${PORT}
+      --kv-type nvfp4
+      --kv-tier auto
+      --max-ctx 262144
+      --prefill-chunk 2048
+      --slots 4
+      --dflash2 /path/to/models/Qwen4-35B-A3B-DFlash2-FITQ-6.00bpw/drafter.fitq
+      --dflash2-codebooks-ram
+      --prefix-cache-dir /var/cache/ember/35b-df2
+      --prefix-cache-ram-mib 2048
+      --prefix-cache-ssd-gib 32
+    checkEndpoint: /health
+    aliases:
+      - qwen4-35b-dflash2
+
+  ember-qwen4-35b-a3b-fp8:
+    cmd: |
+      /usr/local/bin/ember-server
+      --model /path/to/models/qwen4-35b-a3b-fp8-lossless.gguf
+      --model-alias ember-qwen4-35b-a3b-fp8
+      --host 127.0.0.1
+      --port ${PORT}
+      --kv-type nvfp4
+      --kv-tier auto
+      --max-ctx 262144
+      --prefill-chunk 2048
+      --slots 4
+      --cpu-threads 16
+      --warm-cold
+      --mtp-model /path/to/models/qwen4-35b-mtp-fp8.gguf
+      --prefix-cache-dir /var/cache/ember/35b-fp8
+      --prefix-cache-ram-mib 0
+      --prefix-cache-ssd-gib 32
+    checkEndpoint: /health
+    aliases:
+      - qwen4-35b-a3b-fp8
+
+  ember-qwen38-flash-next:
+    cmd: |
+      /usr/local/bin/ember-server
+      --model /path/to/models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf
+      --model-alias ember-qwen38-flash-next
+      --host 127.0.0.1
+      --port ${PORT}
+      --kv-type nvfp4
+      --kv-tier auto
+      --max-ctx 200000
+      --prefill-chunk 2048
+      --slots 4
+      --cpu-threads 16
+      --warm-cold
+      --prefix-cache-dir /var/cache/ember/flashnext
+      --prefix-cache-ram-mib 0
+      --prefix-cache-ssd-gib 64
+    checkEndpoint: /health
+    aliases:
+      - qwen3.8-flash-next
+      - flash-next
