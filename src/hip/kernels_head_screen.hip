@@ -996,11 +996,16 @@ bool head_screen_supported_gguf(GgmlType type, uint32_t V, uint32_t H, const Sid
     return orig_row_b > screen_row_b * 2ull;
 }
 
-bool head_screen_supported_fitq(const FitqMat& mat, uint32_t V, uint32_t H) {
+bool head_screen_supported_fitq(const FitqMat& mat, uint32_t V, uint32_t H,
+                                uint32_t rot_in, const uint32_t* dev_in_signs) {
     if (V < 65536u || V >= (1u << 24)) return false;
     if (choose_wht_block(H) == 0u) return false;
     if (mat.code != fitq::kPlain8 || mat.rot_out != 1u) return false;
     if (mat.data == nullptr || mat.s_row == nullptr) return false;
+    if (rot_in > 1u) {
+        if (dev_in_signs == nullptr || rot_in > kHsMaxH) return false;
+        if ((rot_in & (rot_in - 1u)) != 0u || (H % rot_in) != 0u) return false;
+    }
     return true; // plain8 is 8 bpw -> 4x larger than 2-bit screen!
 }
 

@@ -1370,7 +1370,14 @@ struct Engine::Impl {
     void run_lm_head(const float* x, float* y, uint32_t M, bool allow_screen,
                      uint32_t top_k_req = 24u) {
         if (allow_screen && head_screen.enabled) {
-            kern::head_screen_run(*dev, stream, head_screen, x, y, M, top_k_req);
+            const float* x_in = x;
+            if (weights.lm_head.is_fitq && weights.lm_head.rot_in > 1u) {
+                const FitqScratchPtrs fs = get_fitq_scratch(/*use_pf_bufs=*/false);
+                prepare_fitq_act(x, M, spec.hidden, weights.lm_head.dev_in_signs,
+                                 weights.lm_head.rot_in, fs);
+                x_in = fs.xt;
+            }
+            kern::head_screen_run(*dev, stream, head_screen, x_in, y, M, top_k_req);
             ++head_screen_calls;
             return;
         }
@@ -2147,10 +2154,13 @@ struct Engine::Impl {
             fitq_max_K = std::max<uint32_t>({uint32_t(H), uint32_t(spec.gdn_value_dim),
                                              spec.qsa_heads * spec.qsa_head_dim_v,
                                              spec.f_shared, spec.f_expert});
-            d_fitq_xt = alloc_ws<float>(M * fitq_max_K, "ws.fitq_xt");
-            d_fitq_aq = alloc_ws<int8_t>(M * fitq_max_K, "ws.fitq_aq");
-            d_fitq_amax = alloc_ws<float>(M, "ws.fitq_amax");
-            d_fitq_asum = alloc_ws<int32_t>(M, "ws.fitq_asum");
+            const uint64_t fitq_M = dflash.enabled
+                ? std::max<uint64_t>(M, uint64_t(weights.dflash2.spec.n_proposals()))
+                : M;
+            d_fitq_xt = alloc_ws<float>(fitq_M * fitq_max_K, "ws.fitq_xt");
+            d_fitq_aq = alloc_ws<int8_t>(fitq_M * fitq_max_K, "ws.fitq_aq");
+            d_fitq_amax = alloc_ws<float>(fitq_M, "ws.fitq_amax");
+            d_fitq_asum = alloc_ws<int32_t>(fitq_M, "ws.fitq_asum");
             d_shexp_g = alloc_ws<float>(M * spec.f_shared, "ws.shexp_g");
             d_shexp_u = alloc_ws<float>(M * spec.f_shared, "ws.shexp_u");
             d_shexp_yd = alloc_ws<float>(M * H, "ws.shexp_yd");
@@ -2409,7 +2419,8 @@ struct Engine::Impl {
             const bool hs_supported =
                 weights.lm_head.is_fitq
                     ? kern::head_screen_supported_fitq(weights.lm_head.fitq, uint32_t(V),
-                                                       uint32_t(H))
+                                                       uint32_t(H), weights.lm_head.rot_in,
+                                                       weights.lm_head.dev_in_signs)
                     : kern::head_screen_supported_gguf(weights.lm_head.type, uint32_t(V),
                                                        uint32_t(H), weights.lm_head.side);
             const uint64_t hs_bytes = kern::head_screen_vram_bytes(uint32_t(V), uint32_t(H));
@@ -2418,7 +2429,61 @@ struct Engine::Impl {
             const bool hs_vram_ok =
                 (cfg.vram_cap_gib <= 0.0 || cfg.vram_cap_gib >= 4.0) &&
                 (hs_free > hs_bytes + (512ull << 20));
-            if (hs_want && hs_supported && hs_vram_ok && dev->info().host_tiered_capable()) {
+
+            // Never let the 2-bit head screen (~123 MiB) push an otherwise 100%-resident
+            // model over the fits_all threshold into hybrid cold-expert spill.
+            bool hs_breaks_resident = false;
+            if (hs_want && hs_supported && hs_vram_ok) {
+                uint64_t reserve_b = 0ull;
+                if (cfg.vram_reserve_mib > 0u) {
+                    reserve_b = cfg.vram_reserve_mib << 20;
+                } else if (dev->info().is_wsl) {
+                    const uint64_t wsl_default = 1536ull << 20;
+                    reserve_b = (hs_total > 0ull) ? std::min<uint64_t>(wsl_default, hs_total / 6ull)
+                                                  : wsl_default;
+                } else {
+                    const uint64_t native_default = 1024ull << 20;
+                    reserve_b = (hs_total > 0ull)
+                                    ? std::min<uint64_t>(native_default, hs_total / 8ull)
+                                    : native_default;
+                }
+                const uint64_t trk_tot = dev->tracker().live_bytes();
+                const uint64_t trk_pin = dev->tracker().live_bytes(rt::MemClass::PinnedHost);
+                const uint64_t used_v = (trk_tot > trk_pin) ? (trk_tot - trk_pin) : 0ull;
+                uint64_t eff_free = (hs_free > reserve_b) ? (hs_free - reserve_b) : 0ull;
+                if (cfg.vram_cap_gib > 0.0) {
+                    const uint64_t cap_b = uint64_t(cfg.vram_cap_gib * double(1ull << 30));
+                    const uint64_t cap_avail = (cap_b > used_v) ? (cap_b - used_v) : 0ull;
+                    eff_free = std::min(eff_free, cap_avail);
+                }
+                uint64_t all_exp_req = 0ull;
+                if (weight_src->kind() == ContainerKind::Fitq) {
+                    for (uint32_t il = 0; il < spec.n_layers && il < weights.fitq_expert_metas.size(); ++il) {
+                        all_exp_req += weights.fitq_expert_metas[il].total_expert_bytes;
+                    }
+                    all_exp_req += uint64_t(spec.n_layers) * uint64_t(spec.n_experts + 1u) *
+                                   sizeof(kern::FitqMoESlot);
+                } else {
+                    for (uint32_t il = 0; il < spec.n_layers && il < weights.expert_metas.size(); ++il) {
+                        const auto& m = weights.expert_metas[il];
+                        all_exp_req += uint64_t(spec.n_experts) *
+                                       (m.gate_bytes + m.up_bytes + m.down_bytes);
+                    }
+                    all_exp_req += uint64_t(spec.n_layers) * uint64_t(spec.n_experts + 1u) *
+                                   sizeof(kern::MoESlot);
+                }
+                const uint64_t hs_budget = hs_bytes + (64ull << 20);
+                if (all_exp_req > 0ull && all_exp_req <= eff_free &&
+                    (eff_free < hs_budget || all_exp_req > eff_free - hs_budget)) {
+                    hs_breaks_resident = true;
+                    std::fprintf(stderr,
+                                 "[ember] 2-bit screened LM head skipped (would break 100%% "
+                                 "expert residency); using full LM head\n");
+                }
+            }
+
+            if (hs_want && hs_supported && hs_vram_ok && !hs_breaks_resident &&
+                dev->info().host_tiered_capable()) {
                 try {
                     kern::HeadScreenConfig hcfg{};
                     hcfg.V = uint32_t(V);

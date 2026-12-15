@@ -78,8 +78,11 @@ struct HeadScreenState {
 };
 
 // Returns true if 2-bit head screening is supported and bandwidth-profitable for this LM head.
+// For FITQ plain8 weights with rot_in > 1, the caller must pass the FITQ input-rotated FP32
+// activations (H_{rot_in}(x * dev_in_signs)) to head_screen_run().
 bool head_screen_supported_gguf(GgmlType type, uint32_t V, uint32_t H, const SideScale& side);
-bool head_screen_supported_fitq(const FitqMat& mat, uint32_t V, uint32_t H);
+bool head_screen_supported_fitq(const FitqMat& mat, uint32_t V, uint32_t H,
+                                uint32_t rot_in = 1u, const uint32_t* dev_in_signs = nullptr);
 
 // Estimated persistent VRAM footprint (bytes) of the 2-bit screen buffers.
 uint64_t head_screen_vram_bytes(uint32_t V, uint32_t H);
