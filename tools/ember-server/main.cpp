@@ -2243,6 +2243,7 @@ void print_usage(const char* argv0) {
               << "  --kv-type <bf16|q8|nvfp4>  KV cache format (default: nvfp4)\n"
               << "  --kv-tier <auto|host>      QSA KV placement (default: auto = pool decides; vram is a deprecated alias for auto)\n"
               << "  --kv-hot-blocks <n>        HostTiered VRAM hot blocks/layer (default: 4096)\n"
+              << "  --indexer-keys <int8|bf16> QSA indexer block-key storage (default: int8 = 144 B/block + sdot4 scoring)\n"
               << "  --max-ctx <n>              Shared KV context budget; 0 = auto (min(262144, model ctx_train))\n"
               << "  --prefill-chunk <n>        Prefill chunk window W (default: 2048)\n"
               << "  --slots <n>                Concurrent active slots/streams, 1..4 (default: 4; --streams is an alias)\n"
@@ -2255,6 +2256,8 @@ void print_usage(const char* argv0) {
               << "  --mtp-model <path.gguf>    MTP using a SEPARATE head attached to the model (implies --mtp)\n"
               << "  --mtp-draft <1..5>         Max MTP draft tokens (default: 3)\n"
               << "  --mtp-fixed                Disable adaptive MTP draft depth (always use --mtp-draft)\n"
+              << "  --mtp-draft-vocab <n>      Score only the first n LM-head rows in MTP draft steps (0 = full vocab;\n"
+              << "                             verify stays full-vocab and lossless; ignored with the screened head)\n"
               << "  --dflash2-block-size <N>   Max DFlash2 verify block width 2..8 (default: 8)\n"
               << "  --dflash2-codebooks-ram    Keep DFlash2 selector codebooks in pinned RAM\n"
               << "  --dflash2-fixed            Disable adaptive DFlash2 verify width\n"
@@ -2379,6 +2382,13 @@ int main(int argc, char** argv) {
             else if (a == "--mtp-model") { ecfg.mtp_model_path = need_arg(i, "--mtp-model"); ecfg.enable_mtp = true; }
             else if (a == "--mtp-draft") ecfg.mtp_max_draft = uint32_t(std::stoul(need_arg(i, "--mtp-draft")));
             else if (a == "--mtp-fixed") ecfg.mtp_adaptive = false;
+            else if (a == "--mtp-draft-vocab") ecfg.mtp_draft_vocab = uint32_t(std::stoul(need_arg(i, "--mtp-draft-vocab")));
+            else if (a == "--indexer-keys") {
+                const std::string t = need_arg(i, "--indexer-keys");
+                if (t == "int8") ecfg.indexer_int8 = true;
+                else if (t == "bf16") ecfg.indexer_int8 = false;
+                else { std::fprintf(stderr, "bad --indexer-keys (int8|bf16)\n"); return 2; }
+            }
             else if (a == "--dflash2") { ecfg.dflash2_model_path = need_arg(i, "--dflash2"); ecfg.enable_dflash2 = true; }
             else if (a == "--dflash2-block-size") ecfg.dflash2_max_verify = uint32_t(std::stoul(need_arg(i, "--dflash2-block-size")));
             else if (a == "--dflash2-codebooks-ram") ecfg.dflash2_codebooks_in_ram = true;

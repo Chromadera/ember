@@ -36,6 +36,9 @@ struct EngineConfig {
     KvTierPolicy kv_tier = KvTierPolicy::Auto;
     uint32_t     kv_hot_blocks_per_layer = 4096; // HostTiered VRAM hot blocks per (slot, layer) (4096 = 16K tok)
     bool         kv_hot_blocks_explicit = false; // true when caller/CLI explicitly set kv_hot_blocks_per_layer
+    bool         indexer_int8 = true;            // QSA indexer block keys as int8 + fp32 scale (44% less key VRAM/bandwidth,
+                                                 // sdot4 scoring) instead of bf16; used for the 4x128 indexer shape only.
+                                                 // EMBER_INDEXER_INT8=0 forces bf16 at runtime.
     uint32_t     max_slots = 1;                  // resident shared pool: 1..4; host pool: at most 4 active
     uint64_t     max_ctx_tokens = 0;             // shared KV budget; 0 = auto: min(262144, model ctx_train)
     uint32_t     max_batch = 16;                 // max M per decode_step (<= 16)
@@ -52,6 +55,9 @@ struct EngineConfig {
     std::string mtp_model_path;               // optional standalone MTP GGUF
     uint32_t    mtp_max_draft = 3;            // max draft tokens d per round (1..5)
     bool        mtp_adaptive = true;          // self-tuning per-slot d in {0..mtp_max_draft} via acceptance EMA + measured round ms/tok
+    uint32_t    mtp_draft_vocab = 0;          // 0 = full vocab. N > 0: MTP *draft* steps score only LM-head rows [0, N)
+                                              // (verify always uses the full head, so decoding stays lossless; drafts of
+                                              // tokens >= N are simply never proposed). Ignored when the 2-bit screened head is active.
     bool        enable_suffix_draft = true;   // lossless 4-gram suffix-lookup drafter in greedy speculative_step
 
     // Phase D3/D4: Lossless DFlash2 block-diffusion speculative decoding (docs/DFLASH2_PLAN.md).

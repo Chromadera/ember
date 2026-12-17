@@ -13,6 +13,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <iterator>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -315,6 +316,30 @@ void feed_prefix(Device& dev, const QsaConfig& cfg, TokenPool& pool, const VramA
     dev.sync_device();
 }
 
+// Mean fraction of the reference top-k set recovered by `got` over the tokens that
+// actually select (n_vis > budget). Used for the int8 block-key pass, where scores
+// carry ~0.5% quantisation noise and the boundary of the set may legitimately move.
+double selection_overlap(const std::vector<int32_t>& got, const std::vector<int32_t>& ref,
+                         uint32_t M, uint32_t ctx, uint32_t block_size, uint32_t budget) {
+    double sum = 0.0;
+    uint32_t n_tok = 0;
+    for (uint32_t m = 0; m < M; ++m) {
+        const uint32_t n_vis = (ctx + m + 1u) / block_size;
+        if (n_vis <= budget) continue;
+        std::vector<int32_t> a(got.begin() + ptrdiff_t(size_t(m) * budget),
+                               got.begin() + ptrdiff_t(size_t(m + 1u) * budget));
+        std::vector<int32_t> r(ref.begin() + ptrdiff_t(size_t(m) * budget),
+                               ref.begin() + ptrdiff_t(size_t(m + 1u) * budget));
+        std::sort(a.begin(), a.end());
+        std::sort(r.begin(), r.end());
+        std::vector<int32_t> both;
+        std::set_intersection(a.begin(), a.end(), r.begin(), r.end(), std::back_inserter(both));
+        sum += double(both.size()) / double(budget);
+        ++n_tok;
+    }
+    return n_tok > 0 ? sum / double(n_tok) : 1.0;
+}
+
 void run_shape_parity(Device& dev, const std::filesystem::path& vec_path, const char* shape_name) {
     const VectorFile vf = load_vectors(vec_path);
     std::printf("\n=== Parity: %s (nh=%u, nkv=%u) ===\n", shape_name, vf.nh, vf.nkv);
@@ -338,6 +363,11 @@ void run_shape_parity(Device& dev, const std::filesystem::path& vec_path, const 
     const KvType kv_types[] = {KvType::BF16, KvType::Q8, KvType::NVFP4};
     std::vector<std::vector<float>> bf16_outs(vf.cases.size());
 
+    // Pass 0: bf16 block keys (bit-exact oracle parity). Pass 1: int8 + fp32-scale
+    // block keys (KvLayout::bkey_int8): quantisation-tolerant parity + determinism.
+    for (int key_mode = 0; key_mode < 2; ++key_mode) {
+    const bool keys_i8 = (key_mode == 1);
+    std::printf("--- block keys: %s ---\n", keys_i8 ? "int8 + scale" : "bf16");
     for (KvType kvt : kv_types) {
         const QsaConfig cfg = QsaConfig::from_spec(spec, 0u, kvt);
         ArenaConfig ac;
@@ -349,6 +379,7 @@ void run_shape_parity(Device& dev, const std::filesystem::path& vec_path, const 
         pc.kv = kvt;
         pc.n_slots = 1;
         pc.max_ctx_tokens = 8192;
+        pc.bkey_int8 = keys_i8;
         TokenPool pool(dev, arena, spec, pc);
         SlotStates states(dev, spec, 1, "parity_states");
 
@@ -440,17 +471,31 @@ void run_shape_parity(Device& dev, const std::filesystem::path& vec_path, const 
                 e_sc.rmse = sc_cnt > 0 ? std::sqrt(sc_ss / double(sc_cnt)) : 0.0;
                 e_sc.cos_sim = (sc_ng > 0.0 && sc_nr > 0.0) ? (sc_dot / std::sqrt(sc_ng * sc_nr)) : 1.0;
                 const ErrorMetrics e_out = compute_error(got_out, vc.out);
-                const bool sel_ok = selection_sets_match(got_sc, vc.n_blk_max, got_sel,
-                                                         vc.sel_blocks, vc.M, vc.ctx, 4u,
-                                                         vf.block_budget);
-                std::printf("  %-11s ctx=%4u M=%2u | idx_max=%.2e rmse=%.2e cos=%.7f | out_max=%.2e rmse=%.2e cos=%.7f | sel=%s\n",
-                            ember::kv_type_name(kvt), vc.ctx, vc.M, e_sc.max_abs, e_sc.rmse,
-                            e_sc.cos_sim, e_out.max_abs, e_out.rmse, e_out.cos_sim,
-                            sel_ok ? "OK" : "MISMATCH");
-                check(e_sc.max_abs < 1e-2 && e_sc.rmse < 5e-4 && e_sc.cos_sim > 0.99999,
-                      "indexer score parity vs ref");
-                check(sel_ok, "indexer selection set == ref (mod ties)");
-                check(e_out.max_abs < 2e-3 && e_out.cos_sim > 0.99999, "bf16 qsa_out vs ref");
+                if (!keys_i8) {
+                    const bool sel_ok = selection_sets_match(got_sc, vc.n_blk_max, got_sel,
+                                                             vc.sel_blocks, vc.M, vc.ctx, 4u,
+                                                             vf.block_budget);
+                    std::printf("  %-11s ctx=%4u M=%2u | idx_max=%.2e rmse=%.2e cos=%.7f | out_max=%.2e rmse=%.2e cos=%.7f | sel=%s\n",
+                                ember::kv_type_name(kvt), vc.ctx, vc.M, e_sc.max_abs, e_sc.rmse,
+                                e_sc.cos_sim, e_out.max_abs, e_out.rmse, e_out.cos_sim,
+                                sel_ok ? "OK" : "MISMATCH");
+                    check(e_sc.max_abs < 1e-2 && e_sc.rmse < 5e-4 && e_sc.cos_sim > 0.99999,
+                          "indexer score parity vs ref");
+                    check(sel_ok, "indexer selection set == ref (mod ties)");
+                    check(e_out.max_abs < 2e-3 && e_out.cos_sim > 0.99999, "bf16 qsa_out vs ref");
+                } else {
+                    // int8 keys: scores carry per-block absmax quantisation noise (|e| ~ 0.4%
+                    // of the key magnitude), so compare by cosine + top-k set overlap and
+                    // require the attention output to stay close to the bf16-key reference.
+                    const double overlap = selection_overlap(got_sel, vc.sel_blocks, vc.M, vc.ctx,
+                                                             4u, vf.block_budget);
+                    std::printf("  %-11s ctx=%4u M=%2u | idx_max=%.2e rmse=%.2e cos=%.7f | out_max=%.2e rmse=%.2e cos=%.7f | sel_overlap=%.4f\n",
+                                ember::kv_type_name(kvt), vc.ctx, vc.M, e_sc.max_abs, e_sc.rmse,
+                                e_sc.cos_sim, e_out.max_abs, e_out.rmse, e_out.cos_sim, overlap);
+                    check(e_sc.cos_sim > 0.9999, "int8 indexer score cosine vs ref");
+                    check(overlap >= 0.97, "int8 indexer selection overlap >= 97%");
+                    check(e_out.cos_sim > 0.999, "int8-key qsa_out cosine vs ref");
+                }
 
                 // 3-run determinism check (restoring pre-step open_keys snapshot before repeats)
                 std::vector<float> out_r2(got_out.size()), out_r3(got_out.size());
@@ -510,6 +555,7 @@ void run_shape_parity(Device& dev, const std::filesystem::path& vec_path, const 
             }
         }
     }
+    } // key_mode
 }
 
 void test_radix_tie_breaking(Device& dev) {

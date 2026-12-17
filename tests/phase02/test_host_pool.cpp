@@ -9,7 +9,7 @@
 //   const uint32_t* span_start_dev() const        (null unless shared host)
 //   uint32_t span_start_blocks(stream) const      (global block start; 0 else)
 //   uint8_t*  cold_block_host(slot, layer, local_blk) const
-//   uint16_t* bkey_block_dev(slot, layer, local_blk) const
+//   uint8_t*  bkey_block_dev(slot, layer, local_blk) const   (bf16 or int8 record)
 //   uint64_t  bkey_bytes() const
 //   claim_span / grow_span / release_span / span_ctx / pool_tokens /
 //   used_units / unit_tokens / free_tokens        (shared-host semantics)
@@ -670,7 +670,7 @@ EMBER_TEST(shared_cold_bkey_addressing) {
     const uint64_t BB = pool.kv_block_bytes();
     const uint64_t IDX = pool.idx_dim();
     uint8_t* cold = pool.cold_kv_host();
-    uint16_t* bkey = pool.bkey_dev();
+    uint16_t* bkey = reinterpret_cast<uint16_t*>(pool.bkey_dev()); // bf16 records (default)
     ember_test::expect_true(cold != nullptr, "cold host base present");
     ember_test::expect_true(pool.cold_kv_dev() != nullptr, "cold dev base present");
     ember_test::expect_true(bkey != nullptr, "bkey base present");
@@ -724,7 +724,7 @@ EMBER_TEST(shared_cold_bkey_addressing) {
                             "write visible at pool offset");
     ember_test::expect_true(pool.cold_block_host(0, 0, 0)[0] == uint8_t(0),
                             "neighbour segment untouched (ctor-zeroed)");
-    *pool.bkey_block_dev(1, 0, 0) = uint16_t(0x1234);
+    *reinterpret_cast<uint16_t*>(pool.bkey_block_dev(1, 0, 0)) = uint16_t(0x1234);
     ember_test::expect_true(bkey[uint64_t(kBlocksPerSeg) * IDX] == uint16_t(0x1234),
                             "bkey write visible at pool offset");
 
@@ -900,7 +900,7 @@ EMBER_TEST(legacy_layout_addressing_and_accounting_unchanged) {
                           "legacy free == summed per-slot headroom at pos 0 (S8)");
 
     uint8_t* cold = pool.cold_kv_host();
-    uint16_t* bkey = pool.bkey_dev();
+    uint16_t* bkey = reinterpret_cast<uint16_t*>(pool.bkey_dev()); // bf16 records (default)
     ember_test::expect_true(cold != nullptr && bkey != nullptr, "legacy bases present");
     // [slot][layer] addressing: ((slot*qsa+layer)*B + local).
     expect_offset(pool.cold_block_host(0, 0, 0), cold, uint64_t(0), "legacy origin");
@@ -1053,7 +1053,7 @@ EMBER_TEST(shared_grow_relocates_preserving_cold_and_bkey) {
     for (uint32_t il = 0; il < n_qsa; ++il) {
         for (uint32_t blk = 0; blk < live_blocks; ++blk) {
             uint8_t* cb = pool.cold_block_host(3, il, blk);
-            uint16_t* bk = pool.bkey_block_dev(3, il, blk);
+            uint16_t* bk = reinterpret_cast<uint16_t*>(pool.bkey_block_dev(3, il, blk));
             ember_test::expect_true(cb != nullptr && bk != nullptr, "pre-reloc ptrs non-null");
             for (uint64_t j = 0; j < bb; ++j) cb[j] = cold_byte(il, blk, j);
             for (uint32_t d = 0; d < idx; ++d) bk[d] = bkey_val(il, blk, d);
@@ -1081,7 +1081,7 @@ EMBER_TEST(shared_grow_relocates_preserving_cold_and_bkey) {
     for (uint32_t il = 0; il < n_qsa; ++il) {
         for (uint32_t blk = 0; blk < live_blocks; ++blk) {
             const uint8_t* cb = pool.cold_block_host(3, il, blk);
-            const uint16_t* bk = pool.bkey_block_dev(3, il, blk);
+            const uint16_t* bk = reinterpret_cast<const uint16_t*>(pool.bkey_block_dev(3, il, blk));
             if (!cb || !bk) {
                 cold_ok = bkey_ok = false;
                 continue;

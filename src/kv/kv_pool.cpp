@@ -26,7 +26,7 @@ const char* kv_type_name(KvType t) {
     return "?";
 }
 
-KvLayout kv_layout_for(const ModelSpec& spec, KvType t) {
+KvLayout kv_layout_for(const ModelSpec& spec, KvType t, bool bkey_int8) {
     KvLayout l;
     l.qsa_layers = spec.n_qsa_layers();
     // exact integers: bf16 x2; Q8: ceil(dim/32)*34; NVFP4: ceil(dim/64)*36
@@ -43,8 +43,12 @@ KvLayout kv_layout_for(const ModelSpec& spec, KvType t) {
     l.k_tok_bytes = kv_bytes(spec.qsa_kv_dim);
     l.v_tok_bytes = kv_bytes(spec.qsa_v_dim);
     l.kv_bytes_per_token = (l.k_tok_bytes + l.v_tok_bytes) * l.qsa_layers;
-    // indexer block keys: bf16, one block of kQsaBlockSize tokens per layer
-    l.bkey_layer_bytes = uint64_t(l.blocks_per_page) * spec.indexer_dim * 2;
+    // indexer block keys: one record (bf16 or int8+scale) per block of
+    // kQsaBlockSize tokens per layer
+    l.idx_dim = spec.indexer_dim;
+    l.bkey_int8 = bkey_int8;
+    l.bkey_rec_bytes = kv_bkey_rec_bytes(spec.indexer_dim, bkey_int8);
+    l.bkey_layer_bytes = uint64_t(l.blocks_per_page) * l.bkey_rec_bytes;
     l.bkey_bytes_per_token = l.bkey_layer_bytes * l.qsa_layers / l.page_tokens;
     l.layer_stride = l.k_tok_bytes * l.page_tokens + l.v_tok_bytes * l.page_tokens +
                      l.bkey_layer_bytes;
@@ -111,7 +115,7 @@ bool TokenPool::host_tiered_available(const rt::Device& device) {
 }
 
 TokenPool::TokenPool(rt::Device& device, VramArena& arena, const ModelSpec& spec, Config cfg)
-    : device_(device), arena_(arena), cfg_(std::move(cfg)), layout_(kv_layout_for(spec, cfg_.kv)),
+    : device_(device), arena_(arena), cfg_(std::move(cfg)), layout_(kv_layout_for(spec, cfg_.kv, cfg_.bkey_int8)),
       state_layout_(slot_state_layout_for(spec)) {
     if (cfg_.n_slots == 0) throw std::runtime_error("TokenPool: n_slots is zero");
     if (cfg_.max_ctx_tokens == 0) {
@@ -139,9 +143,7 @@ TokenPool::TokenPool(rt::Device& device, VramArena& arena, const ModelSpec& spec
     }
 
     // ---- HostTiered storage -------------------------------------------------
-    if (layout_.blocks_per_page != 0) {
-        idx_dim_ = uint32_t((layout_.bkey_layer_bytes / layout_.blocks_per_page) >> 1);
-    }
+    idx_dim_ = layout_.idx_dim;
     if (idx_dim_ == 0) throw std::runtime_error("TokenPool: cannot derive indexer dim");
     if (cfg_.hot_blocks_per_layer == 0) {
         throw std::runtime_error("TokenPool: HostTiered needs hot_blocks_per_layer > 0");
@@ -202,7 +204,7 @@ TokenPool::TokenPool(rt::Device& device, VramArena& arena, const ModelSpec& spec
     }
     hot_cache_ = device_.alloc(pool_layer_slots * cfg_.hot_blocks_per_layer * kv_block_bytes_,
                                cfg_.name + ".hot_cache", rt::MemClass::KvPool);
-    bkey_dev_ = device_.alloc(pool_layer_slots * uint64_t(max_blocks_) * idx_dim_ * 2ull,
+    bkey_dev_ = device_.alloc(pool_layer_slots * uint64_t(max_blocks_) * layout_.bkey_rec_bytes,
                               cfg_.name + ".bkey", rt::MemClass::KvPool);
     hot_dir_ = device_.alloc(pool_layer_slots * max_blocks_ * 4ull, cfg_.name + ".hot_dir",
                              rt::MemClass::State);
@@ -525,7 +527,7 @@ uint8_t* TokenPool::cold_block_host(uint32_t slot, uint32_t layer, uint64_t loca
     return static_cast<uint8_t*>(cold_kv_.host) + idx * kv_block_bytes_;
 }
 
-uint16_t* TokenPool::bkey_block_dev(uint32_t slot, uint32_t layer, uint64_t local_blk) const {
+uint8_t* TokenPool::bkey_block_dev(uint32_t slot, uint32_t layer, uint64_t local_blk) const {
     if (!host_tiered() || bkey_dev_.dev == nullptr) return nullptr;
     if (slot >= cfg_.n_slots || layer >= layout_.qsa_layers) return nullptr;
     uint64_t blk = 0;
@@ -542,10 +544,10 @@ uint16_t* TokenPool::bkey_block_dev(uint32_t slot, uint32_t layer, uint64_t loca
         if (local_blk >= max_blocks_) return nullptr;
         const uint64_t ls = uint64_t(slot) * layout_.qsa_layers + layer;
         blk = ls * max_blocks_ + local_blk;
-        return static_cast<uint16_t*>(bkey_dev_.dev) + blk * idx_dim_;
+        return static_cast<uint8_t*>(bkey_dev_.dev) + blk * uint64_t(layout_.bkey_rec_bytes);
     }
     const uint64_t idx = uint64_t(layer) * max_blocks_ + blk;
-    return static_cast<uint16_t*>(bkey_dev_.dev) + idx * idx_dim_;
+    return static_cast<uint8_t*>(bkey_dev_.dev) + idx * uint64_t(layout_.bkey_rec_bytes);
 }
 
 void TokenPool::invalidate_hot_global_range(uint32_t gblk_lo, uint32_t gblk_hi,
@@ -859,7 +861,7 @@ bool TokenPool::shared_grow_forward(uint32_t stream, uint32_t add) {
             }
         }
         if (bkey_dev_.dev != nullptr) {
-            const uint64_t bkey_blk_bytes = uint64_t(idx_dim_) * 2ull;
+            const uint64_t bkey_blk_bytes = uint64_t(layout_.bkey_rec_bytes);
             const uint64_t move_bytes = used_blocks * bkey_blk_bytes;
             uint8_t* bkey_base = static_cast<uint8_t*>(bkey_dev_.dev);
             if (device_.is_null()) {
