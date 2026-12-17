@@ -55,6 +55,8 @@ void print_usage(const char* argv0) {
               << "  --mtp-model <path.gguf>   Standalone MTP GGUF (implies --mtp)\n"
               << "  --mtp-draft <1..5>        Max MTP draft tokens per round (default: 3)\n"
               << "  --mtp-fixed               Use fixed MTP draft depth (disable adaptive EMA)\n"
+              << "  --mtp-draft-vocab <n>     Score only the first n LM-head rows in MTP draft steps (0 = full)\n"
+              << "  --indexer-keys <int8|bf16> QSA indexer block-key storage (default: int8)\n"
               << "  --dflash2 <path>          Enable DFlash2 speculative decoding (HF dir or .fitq)\n"
               << "  --dflash2-block-size <N>  Max DFlash2 verify block width 2..8 (default: 8)\n"
               << "  --dflash2-codebooks-ram   Keep DFlash2 selector codebooks in pinned RAM\n"
@@ -215,6 +217,13 @@ int main(int argc, char** argv) {
                 ecfg.mtp_max_draft = uint32_t(std::stoul(need_arg(i, "--mtp-draft")));
             } else if (a == "--mtp-fixed") {
                 ecfg.mtp_adaptive = false;
+            } else if (a == "--mtp-draft-vocab") {
+                ecfg.mtp_draft_vocab = uint32_t(std::stoul(need_arg(i, "--mtp-draft-vocab")));
+            } else if (a == "--indexer-keys") {
+                const std::string t = need_arg(i, "--indexer-keys");
+                if (t == "int8") ecfg.indexer_int8 = true;
+                else if (t == "bf16") ecfg.indexer_int8 = false;
+                else throw std::runtime_error("bad --indexer-keys (int8|bf16)");
             } else if (a == "--dflash2") {
                 ecfg.dflash2_model_path = need_arg(i, "--dflash2");
                 ecfg.enable_dflash2 = true;

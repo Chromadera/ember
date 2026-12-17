@@ -1723,7 +1723,18 @@ struct Engine::Impl {
 
         // Resolve QSA KV placement (Resident vs Host) using the shared pool, routed
         // expert footprint, and live VRAM headroom.
-        const KvLayout kvl = kv_layout_for(spec, cfg.kv_type);
+        // Indexer block-key format: int8 + fp32 scale (KvLayout::bkey_int8) for the
+        // 4x128 indexer shape unless disabled (EngineConfig::indexer_int8 / env).
+        const bool bkey_int8_env_off = [] {
+            const char* e = std::getenv("EMBER_INDEXER_INT8");
+            return e != nullptr && std::strcmp(e, "0") == 0;
+        }();
+        auto want_bkey_int8 = [&](const ModelSpec& sp) {
+            return cfg.indexer_int8 && !bkey_int8_env_off && sp.indexer_heads == 4u &&
+                   sp.indexer_dim == 128u;
+        };
+        const bool bkey_int8 = want_bkey_int8(spec);
+        const KvLayout kvl = kv_layout_for(spec, cfg.kv_type, bkey_int8);
         uint64_t est_all_experts_bytes = 0ull;
         if (weight_src->kind() == ContainerKind::Fitq) {
             for (const auto& fm : weights.fitq_expert_metas) {
@@ -1790,7 +1801,7 @@ struct Engine::Impl {
         const uint64_t ht_pool_layers =
             ht_shared_pool_eligible ? n_ht_qsa : ht_layer_slots;
         const uint64_t est_ht_vram_bytes =
-            ht_pool_layers * uint64_t(max_blocks_ctx) * uint64_t(spec.indexer_dim) * 2ull +
+            ht_pool_layers * uint64_t(max_blocks_ctx) * uint64_t(kvl.bkey_rec_bytes) +
             ht_pool_layers * uint64_t(ht_hot_blocks) * kv_block_bytes +
             ht_pool_layers * uint64_t(max_blocks_ctx) * 4ull +
             ht_pool_layers * uint64_t(ht_hot_blocks) * 4ull;
@@ -1912,7 +1923,7 @@ struct Engine::Impl {
             mtp.mtp_spec.compress_ratios = {kQsaBlockSize};
             mtp.mtp_spec.ple.present = false;
 
-            const KvLayout mtp_kvl = kv_layout_for(mtp.mtp_spec, cfg.kv_type);
+            const KvLayout mtp_kvl = kv_layout_for(mtp.mtp_spec, cfg.kv_type, want_bkey_int8(mtp.mtp_spec));
             // MTP has 1 QSA layer (~160 KiB/page at NVFP4); size its arena granule to its
             // page size (4 KiB-aligned) instead of the 2 MiB trunk granule to avoid 13x waste.
             // Under HostTiered, pages are never allocated from the arena; keep a 1-granule stub.
@@ -1946,6 +1957,7 @@ struct Engine::Impl {
             mtp_pcfg.hot_blocks_per_layer = ht_hot_blocks;
             mtp_pcfg.sink_blocks = ht_sink_blocks;
             mtp_pcfg.recent_blocks = ht_recent_blocks;
+            mtp_pcfg.bkey_int8 = want_bkey_int8(mtp.mtp_spec);
             mtp.pool = std::make_unique<TokenPool>(*dev, *mtp.arena, mtp.mtp_spec, mtp_pcfg);
             mtp.states = std::make_unique<SlotStates>(*dev, mtp.mtp_spec, cfg.max_slots, "mtp");
             detail::hip_zero_async(stream, mtp.states->buffer().dev, mtp.states->buffer().bytes);
@@ -1986,7 +1998,11 @@ struct Engine::Impl {
         pcfg.hot_blocks_per_layer = ht_hot_blocks;
         pcfg.sink_blocks = ht_sink_blocks;
         pcfg.recent_blocks = ht_recent_blocks;
+        pcfg.bkey_int8 = bkey_int8;
         pool = std::make_unique<TokenPool>(*dev, *arena, spec, pcfg);
+        std::fprintf(stderr, "[ember] indexer block keys: %s (%u B/block/layer%s)\n",
+                     bkey_int8 ? "int8 + fp32 scale" : "bf16", pool->layout().bkey_rec_bytes,
+                     bkey_int8 ? ", sdot4 scoring" : "");
 
         // Trunk speculative shadows (GDN double buffer + open-key snapshot) exist with MTP or DFlash2.
         states = std::make_unique<SlotStates>(*dev, spec, cfg.max_slots, "engine",
@@ -2551,9 +2567,10 @@ struct Engine::Impl {
                 : 0.0;
             if (ep.all_resident) {
                 std::fprintf(stderr,
-                             "[ember] experts: %u/%u resident in VRAM (100%%, %.2f GiB), "
+                             "[ember] experts: %u/%u resident in VRAM (100%%, %.2f GiB%s), "
                              "0 in host RAM | %u layers x %u experts\n",
                              ep.resident_experts, ep.total_experts, double(res_bytes) / gib,
+                             ep.resident_packed ? ", packed per-expert" : "",
                              spec.n_layers, spec.n_experts);
             } else {
                 const uint64_t host_bytes = ep.cold_store_anon && ep.cold_host_store_bytes > 0ull
@@ -8816,6 +8833,17 @@ struct Engine::Impl {
                                                         : MtpRuntime::kSampleHost)) |
                     (screen_mtp ? 0x10u : 0u));
 
+        // MTP draft-vocab cap: draft steps evaluate only LM-head rows [0, Vd) (the low,
+        // frequent token ids of a BPE vocabulary), cutting draft head bandwidth ~V/Vd.
+        // Verify always scores the full V rows, so acceptance stays lossless: a target
+        // token >= Vd can never match a draft and is emitted as the bonus token instead.
+        // Not applied with the screened head (it already prunes rows) or when the caller
+        // wants full draft logits back.
+        const uint32_t Vd = (cfg.mtp_draft_vocab > 0u && cfg.mtp_draft_vocab < V &&
+                             !return_logits && !screen_mtp)
+                                ? cfg.mtp_draft_vocab
+                                : V;
+
         // Run MTP fusion + 1 QSA(+MoE+head) layer over M_rows tokens.
         // Inputs: mtp.d_e_emb [M_rows][H] and h_in_ptr [M_rows][hcd].
         auto run_mtp_layer = [&](uint32_t M_rows, const kern::QsaSlotSpan* spans, uint32_t n_spans,
@@ -8894,7 +8922,12 @@ struct Engine::Impl {
                           hclr);
             kern::hc_mix_inject(*dev, stream, mw.hc_head_up_bf16, weights.out_hc_dummy_inj_bf16,
                                 d_hc_t, d_norm_s, d_mix, d_inj, M_rows, hc, H, hclr);
-            run_lm_head(d_mix, d_logits, M_rows, screen_mtp, fast_gpu_greedy ? 1u : 24u);
+            if (Vd < V) {
+                // Draft-only: plain GEMV over the first Vd head rows -> d_logits [M_rows][Vd].
+                run_proj(weights.lm_head, d_mix, d_logits, M_rows, Vd, H, /*use_pf_bufs=*/false);
+            } else {
+                run_lm_head(d_mix, d_logits, M_rows, screen_mtp, fast_gpu_greedy ? 1u : 24u);
+            }
         };
 
         // Sparse-dist plumbing: row r of SpecDistMetaBlock carries slot b's params, its stored
@@ -8919,12 +8952,13 @@ struct Engine::Impl {
             }
             hdm->rows[r] = rm;
         };
-        auto launch_sparse_dist = [&](uint32_t rows) {
+        // `Vv` is the logits row width: Vd for draft rows, V for verify rows.
+        auto launch_sparse_dist = [&](uint32_t rows, uint32_t Vv) {
             kern::sample_sparse_dist(*dev, stream, d_logits, d_slot_seen, ddm->params, ddm->rows,
-                                     d_sample_ws, mtp.d_dist_out, rows, V);
+                                     d_sample_ws, mtp.d_dist_out, rows, Vv);
         };
-        auto fetch_sparse_dist = [&](uint32_t rows) {
-            const uint64_t bytes = kern::sparse_dist_out_bytes(hdm->params, rows, V);
+        auto fetch_sparse_dist = [&](uint32_t rows, uint32_t Vv) {
+            const uint64_t bytes = kern::sparse_dist_out_bytes(hdm->params, rows, Vv);
             dev->memcpy_d2h(mtp.h_dist_out.host, mtp.d_dist_out, bytes, stream);
             sync->record_and_sync(stream);
             mtp.has_pending_commit_h2d = false;
@@ -8932,12 +8966,12 @@ struct Engine::Impl {
         auto dist_header = [&](uint32_t r) -> const kern::SparseDistHeader& {
             return reinterpret_cast<const kern::SparseDistHeader*>(mtp.h_dist_out.host)[r];
         };
-        auto dist_row = [&](uint32_t rows, uint32_t r, uint32_t b) -> spec::SparseDist {
+        auto dist_row = [&](uint32_t rows, uint32_t Vv, uint32_t r, uint32_t b) -> spec::SparseDist {
             const auto* base = static_cast<const uint8_t*>(mtp.h_dist_out.host);
             const auto* ent = reinterpret_cast<const kern::SparseDistEntry*>(
                 base + size_t(rows) * sizeof(kern::SparseDistHeader));
             uint64_t off = 0;
-            for (uint32_t q = 0; q < r; ++q) off += kern::sparse_dist_k_eff(hdm->params[q], V);
+            for (uint32_t q = 0; q < r; ++q) off += kern::sparse_dist_k_eff(hdm->params[q], Vv);
             return spec::sparse_from_gpu(dist_header(r), ent + off, batch[b].sample);
         };
 
@@ -9160,9 +9194,9 @@ struct Engine::Impl {
                                       /*graph_qsa=*/true, is_sp, bkt);
                         if (fast_gpu_greedy) {
                             kern::sample_argmax_fast(*dev, stream, d_logits, d_sample_ws,
-                                                     d_out_tokens, A, V);
+                                                     d_out_tokens, A, Vd);
                         } else if (fast_gpu_sparse) {
-                            launch_sparse_dist(A);
+                            launch_sparse_dist(A, Vd);
                         }
                     });
                 } else {
@@ -9190,7 +9224,7 @@ struct Engine::Impl {
                 if (fast_gpu_greedy) {
                     if (!use_draft_graph) {
                         kern::sample_argmax_fast(*dev, stream, d_logits, d_sample_ws,
-                                                 d_out_tokens, A, V);
+                                                 d_out_tokens, A, Vd);
                     }
                     dev->memcpy_d2h(tok_host, d_out_tokens, uint64_t(A) * sizeof(int32_t), stream);
                     sync->record_and_sync(stream);
@@ -9199,7 +9233,7 @@ struct Engine::Impl {
                         ++head_screen_fallbacks;
                         run_proj(weights.lm_head, d_mix, d_logits, A, V, H, /*use_pf_bufs=*/false);
                         kern::sample_argmax_fast(*dev, stream, d_logits, d_sample_ws,
-                                                 d_out_tokens, A, V);
+                                                 d_out_tokens, A, Vd);
                         dev->memcpy_d2h(tok_host, d_out_tokens, uint64_t(A) * sizeof(int32_t),
                                         stream);
                         sync->record_and_sync(stream);
@@ -9210,13 +9244,13 @@ struct Engine::Impl {
                         drafts[b].push_back(tok_host[a]);
                     }
                 } else if (fast_gpu_sparse) {
-                    if (!use_draft_graph) launch_sparse_dist(A);
-                    fetch_sparse_dist(A);
+                    if (!use_draft_graph) launch_sparse_dist(A, Vd);
+                    fetch_sparse_dist(A, Vd);
                     if (screen_mtp && !head_screen.last_step_ok()) {
                         ++head_screen_fallbacks;
                         run_proj(weights.lm_head, d_mix, d_logits, A, V, H, /*use_pf_bufs=*/false);
-                        launch_sparse_dist(A);
-                        fetch_sparse_dist(A);
+                        launch_sparse_dist(A, Vd);
+                        fetch_sparse_dist(A, Vd);
                     }
                     for (uint32_t a = 0; a < A; ++a) {
                         const uint32_t b = act[a];
@@ -9224,7 +9258,7 @@ struct Engine::Impl {
                         if (batch[b].sample.temperature <= 0.0f) {
                             tok = dist_header(a).argmax;
                         } else {
-                            spec::SparseDist q = dist_row(A, a, b);
+                            spec::SparseDist q = dist_row(A, Vd, a, b);
                             tok = spec::sample_categorical_sparse(q, slot_rngs[b]);
                             draft_sparse[b].push_back(std::move(q));
                         }
@@ -9232,17 +9266,17 @@ struct Engine::Impl {
                         drafts[b].push_back(tok);
                     }
                 } else {
-                    logits_host.resize(size_t(A) * V);
+                    logits_host.resize(size_t(A) * Vd);
                     dev->memcpy_d2h(logits_host.data(), d_logits,
-                                    uint64_t(A) * V * sizeof(float), stream);
+                                    uint64_t(A) * Vd * sizeof(float), stream);
                     sync->record_and_sync(stream);
                     mtp.has_pending_commit_h2d = false;
                     for (uint32_t a = 0; a < A; ++a) {
                         const uint32_t b = act[a];
-                        const float* lrow = logits_host.data() + size_t(a) * V;
+                        const float* lrow = logits_host.data() + size_t(a) * Vd;
                         if (return_logits) {
                             auto& dst = out.results[b].draft_logits;
-                            dst.insert(dst.end(), lrow, lrow + V);
+                            dst.insert(dst.end(), lrow, lrow + Vd);
                         }
                         const int32_t* seen_ptr =
                             draft_seen[b].empty() ? nullptr : draft_seen[b].data();
@@ -9250,7 +9284,7 @@ struct Engine::Impl {
                         if (batch[b].sample.temperature <= 0.0f) {
                             float lmax = -3.0e38f;
                             const float pp = batch[b].sample.presence_penalty;
-                            for (uint32_t i = 0; i < V; ++i) {
+                            for (uint32_t i = 0; i < Vd; ++i) {
                                 float v = lrow[i];
                                 if (pp != 0.0f && seen_ptr && seen_ptr[i] > 0) v -= pp;
                                 if (v > lmax) {
@@ -9260,12 +9294,12 @@ struct Engine::Impl {
                             }
                         } else {
                             std::vector<double> q =
-                                spec::filtered_probs(lrow, seen_ptr, V, batch[b].sample);
+                                spec::filtered_probs(lrow, seen_ptr, Vd, batch[b].sample);
                             tok = spec::sample_categorical(q, slot_rngs[b]);
                             draft_probs[b].push_back(std::move(q));
                         }
                         if (batch[b].update_seen && !draft_seen[b].empty() && tok >= 0 &&
-                            uint32_t(tok) < V) {
+                            uint32_t(tok) < Vd) {
                             draft_seen[b][size_t(tok)] += 1;
                         }
                         cur_tok[b] = tok;
@@ -9547,7 +9581,7 @@ struct Engine::Impl {
                 kern::sample_argmax_fast(*dev, stream, d_logits, d_sample_ws, d_out_tokens,
                                          M_total, V);
             } else if (fast_gpu_sparse) {
-                launch_sparse_dist(M_total);
+                launch_sparse_dist(M_total, V);
             }
         };
 
@@ -9713,7 +9747,7 @@ struct Engine::Impl {
                     kern::sample_argmax_fast(*dev, stream, d_logits, d_sample_ws, d_out_tokens,
                                              M_total, V);
                 } else if (fast_gpu_sparse) {
-                    launch_sparse_dist(M_total);
+                    launch_sparse_dist(M_total, V);
                 }
             });
         } else {
@@ -9757,12 +9791,12 @@ struct Engine::Impl {
                 commit_c[b] = acc + 1u;
             }
         } else if (fast_gpu_sparse) {
-            fetch_sparse_dist(M_total);
+            fetch_sparse_dist(M_total, V);
             if (screen_mtp && !head_screen.last_step_ok()) {
                 ++head_screen_fallbacks;
                 run_proj(weights.lm_head, d_mix, d_logits, M_total, V, H, /*use_pf_bufs=*/false);
-                launch_sparse_dist(M_total);
-                fetch_sparse_dist(M_total);
+                launch_sparse_dist(M_total, V);
+                fetch_sparse_dist(M_total, V);
             }
             for (uint32_t b = 0; b < B; ++b) {
                 const uint32_t d = uint32_t(drafts[b].size());
@@ -9789,7 +9823,7 @@ struct Engine::Impl {
                 } else {
                     bool rejected = false;
                     for (uint32_t i = 0; i < d; ++i) {
-                        const spec::SparseDist p = dist_row(M_total, win_off[b] + i, b);
+                        const spec::SparseDist p = dist_row(M_total, V, win_off[b] + i, b);
                         const spec::RejectionResult rr = spec::rejection_step_sparse(
                             p, draft_sparse[b][i], drafts[b][i], slot_rngs[b]);
                         if (!rr.accepted) {
@@ -9801,7 +9835,7 @@ struct Engine::Impl {
                         ++acc;
                     }
                     if (!rejected) {
-                        const spec::SparseDist p_last = dist_row(M_total, win_off[b] + d, b);
+                        const spec::SparseDist p_last = dist_row(M_total, V, win_off[b] + d, b);
                         res.emitted.push_back(spec::sample_categorical_sparse(p_last, slot_rngs[b]));
                     }
                 }
@@ -10317,7 +10351,7 @@ struct Engine::Impl {
             : 0u;
         const uint64_t k4 = 4ull * kl.k_tok_bytes;
         const uint64_t v4 = 4ull * kl.v_tok_bytes;
-        const uint64_t bk_row_bytes = uint64_t(tp.idx_dim()) * sizeof(uint16_t);
+        const uint64_t bk_row_bytes = uint64_t(kl.bkey_rec_bytes);
         for (uint32_t l = 0; l < kl.qsa_layers; ++l) {
             // Per-block addressing via the pool helpers: the shared host layout
             // adds the slot's span start (legacy keeps [slot][layer] addressing).
@@ -10328,7 +10362,7 @@ struct Engine::Impl {
                     std::memcpy(dst_page + tp.k_off(l, b * 4u), cb, size_t(k4));
                     std::memcpy(dst_page + tp.v_off(l, b * 4u), cb + k4, size_t(v4));
                 }
-                const uint16_t* bk_src = tp.bkey_block_dev(slot, l, blk0 + b);
+                const uint8_t* bk_src = tp.bkey_block_dev(slot, l, blk0 + b);
                 if (bk_src != nullptr) {
                     dev->memcpy_d2h(dst_page + tp.bkey_off(l, b), bk_src, bk_row_bytes, stream);
                 }
@@ -10352,7 +10386,7 @@ struct Engine::Impl {
             : 0u;
         const uint64_t k4 = 4ull * kl.k_tok_bytes;
         const uint64_t v4 = 4ull * kl.v_tok_bytes;
-        const uint64_t bk_row_bytes = uint64_t(tp.idx_dim()) * sizeof(uint16_t);
+        const uint64_t bk_row_bytes = uint64_t(kl.bkey_rec_bytes);
         for (uint32_t l = 0; l < kl.qsa_layers; ++l) {
             // Per-block addressing via the pool helpers (see read_kv_page_to_host).
             // Callers must have claimed the slot's span first (reset_slot +
@@ -10363,7 +10397,7 @@ struct Engine::Impl {
                     std::memcpy(cb, src_page + tp.k_off(l, b * 4u), size_t(k4));
                     std::memcpy(cb + k4, src_page + tp.v_off(l, b * 4u), size_t(v4));
                 }
-                uint16_t* bk_dst = tp.bkey_block_dev(slot, l, blk0 + b);
+                uint8_t* bk_dst = tp.bkey_block_dev(slot, l, blk0 + b);
                 if (bk_dst != nullptr) {
                     dev->memcpy_h2d(bk_dst, src_page + tp.bkey_off(l, b), bk_row_bytes, stream);
                 }

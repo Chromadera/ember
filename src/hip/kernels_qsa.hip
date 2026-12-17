@@ -8,6 +8,7 @@
 #include "ember/quant.h"
 
 #include "hip_common.h"
+#include "qsa_bkey.h"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -244,9 +245,9 @@ __device__ inline uint64_t page_bkey_off(const KvLayout& l, uint32_t qsa_layer,
 // ---------------------------------------------------------------------------
 // HostTiered (KvStorageMode::HostTiered) addressing
 //
-//   bkey      VRAM,  bf16. Legacy: [slot][layer][max_blocks][idx_dim].
-//             Shared one-pool (host_shared_pool): [layer][max_blocks][idx_dim],
-//             pool block = span_start[slot] + local block.
+//   bkey      VRAM, block-key records (bf16 or int8+scale, kv_layout.bkey_rec_bytes).
+//             Legacy: [slot][layer][max_blocks]. Shared one-pool (host_shared_pool):
+//             [layer][max_blocks], pool block = span_start[slot] + local block.
 //   cold_kv   pinned non-coherent mapped host RAM, blocks of (K[4] V[4]) —
 //             block bytes = 4 * (k_tok + v_tok). Legacy: [slot][layer][max_blocks].
 //             Shared one-pool: [layer][max_blocks], pool block as above.
@@ -269,8 +270,8 @@ __device__ inline uint64_t ht_gblk(const QsaPoolView& pv, uint32_t slot, uint64_
     return pv.host_shared_pool ? uint64_t(pv.span_start[slot]) + local_blk : local_blk;
 }
 
-__device__ inline uint16_t* ht_bkey_ptr(const QsaPoolView& pv, uint32_t slot, uint32_t layer,
-                                        uint64_t blk) {
+__device__ inline uint8_t* ht_bkey_ptr(const QsaPoolView& pv, uint32_t slot, uint32_t layer,
+                                       uint64_t blk) {
     if (pv.host_shared_pool) {
         return pv.bkey_base +
                (uint64_t(layer) * pv.bkey_max_blocks + ht_gblk(pv, slot, blk)) * pv.bkey_stride;
@@ -676,17 +677,17 @@ __global__ void __launch_bounds__(kBlock) k_qsa_prep_fused(
                 __syncthreads();
 
                 const uint64_t blk_start_pos = block_idx * block_size;
-                uint16_t* dst;
+                uint8_t* rec;
                 if (pv.host_tiered) {
-                    dst = ht_bkey_ptr(pv, meta.slot, qsa_layer_idx, block_idx);
+                    rec = ht_bkey_ptr(pv, meta.slot, qsa_layer_idx, block_idx);
                 } else {
                     uint32_t page_idx, blk_in_page;
                     divmod_u64(block_idx, pv.kv_layout.blocks_per_page, page_idx, blk_in_page);
-                    dst = reinterpret_cast<uint16_t*>(
-                        get_page_ptr(pv, meta.slot, page_idx) +
-                        page_bkey_off(pv.kv_layout, qsa_layer_idx, blk_in_page));
+                    rec = get_page_ptr(pv, meta.slot, page_idx) +
+                          page_bkey_off(pv.kv_layout, qsa_layer_idx, blk_in_page);
                 }
 
+                __shared__ float fin[128];
                 if (tid < half_r) {
                     const float x1 = rope_buf[tid];
                     const float x2 = rope_buf[tid + half_r];
@@ -699,11 +700,15 @@ __global__ void __launch_bounds__(kBlock) k_qsa_prep_fused(
                     sincos(angle, &s_d, &c_d);
                     const float c_f = float(c_d);
                     const float s_f = float(s_d);
-                    dst[tid] = f32_to_bf16(x1 * c_f - x2 * s_f);
-                    dst[tid + half_r] = f32_to_bf16(x2 * c_f + x1 * s_f);
+                    fin[tid] = x1 * c_f - x2 * s_f;
+                    fin[tid + half_r] = x2 * c_f + x1 * s_f;
                 } else if (tid >= rope_dims && tid < idx_dim) {
-                    dst[tid] = f32_to_bf16(kn);
+                    fin[tid] = kn;
                 }
+                __syncthreads();
+                bkey::store_record(rec, (tid < idx_dim) ? fin[tid] : 0.0f, tid, idx_dim,
+                                   pv.kv_layout.bkey_int8, red,
+                                   [](float x) { return f32_to_bf16(x); });
             } else {
                 if (tid < idx_dim) {
                     const float raw_f =
@@ -945,11 +950,12 @@ __global__ void k_qsa_finalize_blocks(const float* __restrict__ idx,
 
     const uint32_t page_idx = uint32_t(job.block_idx / pv.kv_layout.blocks_per_page);
     const uint32_t blk_in_page = uint32_t(job.block_idx % pv.kv_layout.blocks_per_page);
-    uint16_t* dst = pv.host_tiered
+    uint8_t* rec = pv.host_tiered
         ? ht_bkey_ptr(pv, job.slot, qsa_layer_idx, job.block_idx)
-        : reinterpret_cast<uint16_t*>(get_page_ptr(pv, job.slot, page_idx) +
-                                      page_bkey_off(pv.kv_layout, qsa_layer_idx, blk_in_page));
+        : (get_page_ptr(pv, job.slot, page_idx) +
+           page_bkey_off(pv.kv_layout, qsa_layer_idx, blk_in_page));
 
+    __shared__ float fin[128];
     const uint32_t half_r = rope_dims >> 1;
     if (tid < half_r) {
         const float x1 = rope_buf[tid];
@@ -962,11 +968,14 @@ __global__ void k_qsa_finalize_blocks(const float* __restrict__ idx,
         sincos(angle, &s_d, &c_d);
         const float c_f = float(c_d);
         const float s_f = float(s_d);
-        dst[tid] = f32_to_bf16(x1 * c_f - x2 * s_f);
-        dst[tid + half_r] = f32_to_bf16(x2 * c_f + x1 * s_f);
+        fin[tid] = x1 * c_f - x2 * s_f;
+        fin[tid + half_r] = x2 * c_f + x1 * s_f;
     } else if (tid >= rope_dims && tid < idx_dim) {
-        dst[tid] = f32_to_bf16(kn);
+        fin[tid] = kn;
     }
+    __syncthreads();
+    bkey::store_record(rec, (tid < idx_dim) ? fin[tid] : 0.0f, tid, idx_dim,
+                       pv.kv_layout.bkey_int8, red, [](float x) { return f32_to_bf16(x); });
 }
 
 // ---------------------------------------------------------------------------
@@ -1071,11 +1080,12 @@ __global__ void k_qsa_verify_blocks_and_open_keys(const float* __restrict__ idx,
         const uint64_t blk_start_pos = b * block_size;
         const uint32_t page_idx = uint32_t(b / pv.kv_layout.blocks_per_page);
         const uint32_t blk_in_page = uint32_t(b % pv.kv_layout.blocks_per_page);
-        uint16_t* dst = pv.host_tiered
+        uint8_t* rec = pv.host_tiered
             ? ht_bkey_ptr(pv, sp.slot, qsa_layer_idx, b)
-            : reinterpret_cast<uint16_t*>(get_page_ptr(pv, sp.slot, page_idx) +
-                                          page_bkey_off(pv.kv_layout, qsa_layer_idx, blk_in_page));
+            : (get_page_ptr(pv, sp.slot, page_idx) +
+               page_bkey_off(pv.kv_layout, qsa_layer_idx, blk_in_page));
 
+        __shared__ float fin[128];
         if (tid < half_r) {
             const float x1 = rope_buf[tid];
             const float x2 = rope_buf[tid + half_r];
@@ -1088,11 +1098,14 @@ __global__ void k_qsa_verify_blocks_and_open_keys(const float* __restrict__ idx,
             sincos(angle, &s_d, &c_d);
             const float c_f = float(c_d);
             const float s_f = float(s_d);
-            dst[tid] = f32_to_bf16(x1 * c_f - x2 * s_f);
-            dst[tid + half_r] = f32_to_bf16(x2 * c_f + x1 * s_f);
+            fin[tid] = x1 * c_f - x2 * s_f;
+            fin[tid + half_r] = x2 * c_f + x1 * s_f;
         } else if (tid >= rope_dims && tid < idx_dim) {
-            dst[tid] = f32_to_bf16(kn);
+            fin[tid] = kn;
         }
+        __syncthreads();
+        bkey::store_record(rec, (tid < idx_dim) ? fin[tid] : 0.0f, tid, idx_dim,
+                           pv.kv_layout.bkey_int8, red, [](float x) { return f32_to_bf16(x); });
         __syncthreads();
     }
 
@@ -1161,10 +1174,10 @@ __global__ void k_qsa_score_blocks(const uint16_t* __restrict__ q_idx_bf16, QsaP
 
     uint32_t page_idx, blk_in_page;
     divmod_u32(b, pv.kv_layout.blocks_per_page, page_idx, blk_in_page);
-    const uint16_t* kb = pv.host_tiered
-        ? ht_bkey_ptr(pv, sp.slot, qsa_layer_idx, b)
-        : reinterpret_cast<const uint16_t*>(get_page_ptr(pv, sp.slot, page_idx) +
-                                           page_bkey_off(pv.kv_layout, qsa_layer_idx, blk_in_page));
+    const uint16_t* kb = reinterpret_cast<const uint16_t*>(
+        pv.host_tiered ? ht_bkey_ptr(pv, sp.slot, qsa_layer_idx, b)
+                       : (get_page_ptr(pv, sp.slot, page_idx) +
+                          page_bkey_off(pv.kv_layout, qsa_layer_idx, blk_in_page)));
 
     // Each lane in wave32 loads 4 contiguous bf16 elements of K_b (128 / 32 = 4).
     const uint32_t d0 = lane * 4u;
@@ -1210,17 +1223,16 @@ __global__ void k_qsa_score_blocks(const uint16_t* __restrict__ q_idx_bf16, QsaP
 // ---------------------------------------------------------------------------
 constexpr uint32_t kScoreTokTile = 16u;
 
-__device__ __forceinline__ const uint16_t* load_bkey_ptr(const QsaPoolView& pv, uint32_t slot,
-                                                         uint32_t qsa_layer_idx, uint32_t b,
-                                                         uint32_t bpp) {
+__device__ __forceinline__ const uint8_t* load_bkey_ptr(const QsaPoolView& pv, uint32_t slot,
+                                                        uint32_t qsa_layer_idx, uint32_t b,
+                                                        uint32_t bpp) {
     if (pv.host_tiered) {
         return ht_bkey_ptr(pv, slot, qsa_layer_idx, b);
     }
     uint32_t page_idx, blk_in_page;
     divmod_u32(b, bpp, page_idx, blk_in_page);
-    return reinterpret_cast<const uint16_t*>(get_page_ptr(pv, slot, page_idx) +
-                                             page_bkey_off(pv.kv_layout, qsa_layer_idx,
-                                                           blk_in_page));
+    return get_page_ptr(pv, slot, page_idx) +
+           page_bkey_off(pv.kv_layout, qsa_layer_idx, blk_in_page);
 }
 
 __global__ void __launch_bounds__(kBlock) k_qsa_score_blocks_dev(
@@ -1261,7 +1273,7 @@ __global__ void __launch_bounds__(kBlock) k_qsa_score_blocks_dev(
                 q_reg[h][3] = embdev::bf16_to_f32(uint16_t(qp.y >> 16));
             }
             for (uint32_t b = b_start + wave; b < tm.n_complete; b += uint32_t(gridDim.x) * 8u) {
-                const uint16_t* kb = load_bkey_ptr(pv, tm.slot, qsa_layer_idx, b, bpp);
+                const uint16_t* kb = reinterpret_cast<const uint16_t*>(load_bkey_ptr(pv, tm.slot, qsa_layer_idx, b, bpp));
                 const v2u32_a8 packed =
                     __builtin_nontemporal_load(reinterpret_cast<const v2u32_a8*>(kb + d0));
                 const float k0 = embdev::bf16_to_f32(uint16_t(packed[0] & 0xFFFFu));
@@ -1326,7 +1338,7 @@ __global__ void __launch_bounds__(kBlock) k_qsa_score_blocks_dev(
                 q_reg[h][3] = embdev::bf16_to_f32(uint16_t(qp.y >> 16));
             }
             for (uint32_t b = b_start + wave; b < tm0.n_complete; b += uint32_t(gridDim.x) * 8u) {
-                const uint16_t* kb = load_bkey_ptr(pv, my_slot, qsa_layer_idx, b, bpp);
+                const uint16_t* kb = reinterpret_cast<const uint16_t*>(load_bkey_ptr(pv, my_slot, qsa_layer_idx, b, bpp));
                 const v2u32_a8 packed =
                     __builtin_nontemporal_load(reinterpret_cast<const v2u32_a8*>(kb + d0));
                 const float k0 = embdev::bf16_to_f32(uint16_t(packed[0] & 0xFFFFu));
@@ -1397,7 +1409,7 @@ __global__ void __launch_bounds__(kBlock) k_qsa_score_blocks_dev(
                 __syncthreads();
 
                 for (uint32_t b = b_start + wave; b < max_nc; b += uint32_t(gridDim.x) * 8u) {
-                    const uint16_t* kb = load_bkey_ptr(pv, my_slot, qsa_layer_idx, b, bpp);
+                    const uint16_t* kb = reinterpret_cast<const uint16_t*>(load_bkey_ptr(pv, my_slot, qsa_layer_idx, b, bpp));
                     const v2u32_a8 packed =
                         __builtin_nontemporal_load(reinterpret_cast<const v2u32_a8*>(kb + d0));
                     const float k0 = embdev::bf16_to_f32(uint16_t(packed[0] & 0xFFFFu));
@@ -1438,7 +1450,7 @@ __global__ void __launch_bounds__(kBlock) k_qsa_score_blocks_dev(
     const QsaTokMeta tm = tok_dev[m];
     if (b_start >= tm.n_complete || tm.n_complete <= block_budget) return;
     for (uint32_t b = b_start + wave; b < tm.n_complete; b += uint32_t(gridDim.x) * 8u) {
-        const uint16_t* kb = load_bkey_ptr(pv, tm.slot, qsa_layer_idx, b, bpp);
+        const uint16_t* kb = reinterpret_cast<const uint16_t*>(load_bkey_ptr(pv, tm.slot, qsa_layer_idx, b, bpp));
 
         float k0 = 0.0f, k1 = 0.0f, k2 = 0.0f, k3 = 0.0f;
         if (d0 + 3u < idx_dim) {
@@ -1513,7 +1525,7 @@ __global__ void __launch_bounds__(kBlock) k_qsa_score_blocks_span_dev(
                 q_reg[h][3] = embdev::bf16_to_f32(uint16_t(qp.y >> 16));
             }
             for (uint32_t b = b_start + wave; b < tm.n_complete; b += uint32_t(gridDim.x) * 8u) {
-                const uint16_t* kb = load_bkey_ptr(pv, sp.slot, qsa_layer_idx, b, bpp);
+                const uint16_t* kb = reinterpret_cast<const uint16_t*>(load_bkey_ptr(pv, sp.slot, qsa_layer_idx, b, bpp));
                 const v2u32_a8 packed =
                     __builtin_nontemporal_load(reinterpret_cast<const v2u32_a8*>(kb + d0));
                 const float k0 = embdev::bf16_to_f32(uint16_t(packed[0] & 0xFFFFu));
@@ -1564,7 +1576,7 @@ __global__ void __launch_bounds__(kBlock) k_qsa_score_blocks_span_dev(
                 __syncthreads();
 
                 for (uint32_t b = b_start + wave; b < max_nc; b += uint32_t(gridDim.x) * 8u) {
-                    const uint16_t* kb = load_bkey_ptr(pv, sp.slot, qsa_layer_idx, b, bpp);
+                    const uint16_t* kb = reinterpret_cast<const uint16_t*>(load_bkey_ptr(pv, sp.slot, qsa_layer_idx, b, bpp));
                     const v2u32_a8 packed =
                         __builtin_nontemporal_load(reinterpret_cast<const v2u32_a8*>(kb + d0));
                     const float k0 = embdev::bf16_to_f32(uint16_t(packed[0] & 0xFFFFu));
@@ -1608,7 +1620,7 @@ __global__ void __launch_bounds__(kBlock) k_qsa_score_blocks_span_dev(
     }
     if (b_start >= max_nc) return;
     for (uint32_t b = b_start + wave; b < max_nc; b += uint32_t(gridDim.x) * 8u) {
-        const uint16_t* kb = load_bkey_ptr(pv, sp.slot, qsa_layer_idx, b, bpp);
+        const uint16_t* kb = reinterpret_cast<const uint16_t*>(load_bkey_ptr(pv, sp.slot, qsa_layer_idx, b, bpp));
         float k0 = 0.0f, k1 = 0.0f, k2 = 0.0f, k3 = 0.0f;
         if (d0 + 3u < idx_dim) {
             const v2u32_a8 packed =
@@ -1640,6 +1652,230 @@ __global__ void __launch_bounds__(kBlock) k_qsa_score_blocks_span_dev(
                 scores[size_t(m) * score_stride + b] = total_relu * inv_sqrt_d;
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 5 (int8 records, KvLayout::bkey_int8): block scoring with 8 lanes per
+// block (one 16-B load of codes per lane), 4 blocks per wave, 32 per WG, the
+// tile's <= 16 queries quantised once to int8 in LDS (qsa_bkey.h). Same token
+// tiling / slot-dedup / budget-skip semantics as the three bf16 kernels above.
+// Requires idx_heads == 4 && idx_dim == 128 (checked at launch).
+// ---------------------------------------------------------------------------
+constexpr uint32_t kI8BlocksPerWG = 32u; // 8 waves x 4 blocks
+
+// Scores blocks [b_start, max_nc) (grid-stride `stride`) for the tile in `L`.
+// Wave-uniform control flow: every lane runs every iteration (group shuffles);
+// lanes whose block is out of range clamp the load and skip the store.
+__device__ __forceinline__ void score_tile_i8(const QsaPoolView& pv, uint32_t slot,
+                                              uint32_t qsa_layer_idx, const bkey::TileI8& L,
+                                              uint32_t tile_cnt, uint32_t max_nc,
+                                              uint32_t b_start, uint32_t stride,
+                                              float* __restrict__ scores, uint32_t score_stride,
+                                              uint32_t block_budget, uint32_t tid) {
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 3;
+    const uint32_t j = lane & 7u;
+    const uint32_t bpp = pv.kv_layout.blocks_per_page;
+    const uint32_t scale_off = kv_bkey_scale_off(pv.kv_layout.idx_dim);
+    for (uint32_t base = b_start + wave * 4u; base < max_nc; base += stride) {
+        const uint32_t b = base + g;
+        const uint32_t b_ld = (b < max_nc) ? b : (max_nc - 1u);
+        const uint8_t* rec = load_bkey_ptr(pv, slot, qsa_layer_idx, b_ld, bpp);
+        bkey::v4u32_a16 kw;
+        float sk;
+        bkey::load_record(rec, j, scale_off, kw, sk);
+        for (uint32_t u = 0u; u < tile_cnt; ++u) {
+            const uint32_t nc_u = L.nc[u];
+            const float sc = bkey::score_record(kw, sk, L, u, j);
+            if (j == 0u && b < nc_u && nc_u > block_budget) {
+                scores[size_t(L.tok_idx[u]) * score_stride + b] = sc;
+            }
+        }
+    }
+}
+
+// Quantise the tile's tokens (L.tok_idx[0..tile_cnt)) into L; one 8-lane group per token.
+__device__ __forceinline__ void quant_tile_i8(const uint16_t* __restrict__ q_idx_bf16,
+                                              bkey::TileI8& L, uint32_t tile_cnt,
+                                              float inv_sqrt_d, uint32_t tid) {
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 3;
+    const uint32_t j = lane & 7u;
+    for (uint32_t u = wave * 4u + g; u < tile_cnt; u += 32u) {
+        bkey::quant_tok(q_idx_bf16 + size_t(L.tok_idx[u]) * (4u * 128u), j, u, L, inv_sqrt_d);
+    }
+}
+
+// Kernel 5-i8 (host-known spans, qsa_forward). Grid: (ceil(max_blocks / 32), n_slots).
+__global__ void __launch_bounds__(kBlock) k_qsa_score_blocks_i8(
+    const uint16_t* __restrict__ q_idx_bf16, QsaPoolView pv, float* __restrict__ scores,
+    uint32_t score_stride, QsaBatchInline inl, const QsaSpanDev* __restrict__ span_dev,
+    const QsaTokMeta* __restrict__ tok_dev, uint32_t n_slots, uint32_t idx_dim,
+    uint32_t qsa_layer_idx) {
+    __shared__ bkey::TileI8 L;
+    const uint32_t s = blockIdx.y;
+    if (s >= n_slots) return;
+    const QsaSpanDev sp = get_span_meta(inl, span_dev, s);
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const float inv_sqrt_d = rsqrtf(float(idx_dim));
+    const uint32_t b_start = blockIdx.x * kI8BlocksPerWG;
+    const uint32_t stride = uint32_t(gridDim.x) * kI8BlocksPerWG;
+    if (b_start >= sp.max_n_complete) return;
+
+    for (uint32_t t0 = 0u; t0 < sp.M; t0 += bkey::kTile) {
+        const uint32_t tile_cnt = min(bkey::kTile, sp.M - t0);
+        if (t0 != 0u) __syncthreads();
+        if (wave == 0u && lane < tile_cnt) {
+            const uint32_t m = sp.tok_offset + t0 + lane;
+            L.tok_idx[lane] = m;
+            L.nc[lane] = get_tok_meta(inl, tok_dev, m).n_complete;
+        }
+        __syncthreads();
+        quant_tile_i8(q_idx_bf16, L, tile_cnt, inv_sqrt_d, tid);
+        __syncthreads();
+        score_tile_i8(pv, sp.slot, qsa_layer_idx, L, tile_cnt, sp.max_n_complete, b_start, stride,
+                      scores, score_stride, /*block_budget=*/0u, tid);
+    }
+}
+
+// Kernel 5-i8 (capture-safe decode, qsa_forward_graph). Grid: (gx, M).
+__global__ void __launch_bounds__(kBlock) k_qsa_score_blocks_dev_i8(
+    const uint16_t* __restrict__ q_idx_bf16, QsaPoolView pv, float* __restrict__ scores,
+    uint32_t score_stride, const QsaTokMeta* __restrict__ tok_dev, uint32_t M, uint32_t idx_dim,
+    uint32_t block_budget, uint32_t qsa_layer_idx) {
+    __shared__ bkey::TileI8 L;
+    __shared__ uint32_t s_cnt;
+    __shared__ uint32_t s_max_nc;
+    __shared__ uint32_t s_has_more;
+
+    const uint32_t m = blockIdx.y;
+    const uint32_t b_start = blockIdx.x * kI8BlocksPerWG;
+    const uint32_t stride = uint32_t(gridDim.x) * kI8BlocksPerWG;
+    if (m >= M || b_start >= score_stride) return;
+    const uint32_t tid = threadIdx.x;
+    const float inv_sqrt_d = rsqrtf(float(idx_dim));
+    const QsaTokMeta tm0 = tok_dev[m];
+    const uint32_t my_slot = tm0.slot;
+
+    if (M == 1u) {
+        if (b_start >= tm0.n_complete || tm0.n_complete <= block_budget) return;
+        if (tid == 0u) {
+            L.tok_idx[0] = 0u;
+            L.nc[0] = tm0.n_complete;
+        }
+        __syncthreads();
+        quant_tile_i8(q_idx_bf16, L, 1u, inv_sqrt_d, tid);
+        __syncthreads();
+        score_tile_i8(pv, my_slot, qsa_layer_idx, L, 1u, tm0.n_complete, b_start, stride, scores,
+                      score_stride, block_budget, tid);
+        return;
+    }
+
+    // Only the first token of a slot scores that slot's blocks (for all its tokens).
+    if (tid == 0u) {
+        uint32_t first = 1u;
+        for (uint32_t p = 0u; p < m; ++p) {
+            if (tok_dev[p].slot == my_slot) {
+                first = 0u;
+                break;
+            }
+        }
+        s_cnt = first;
+    }
+    __syncthreads();
+    if (s_cnt == 0u) return;
+
+    for (uint32_t match_skip = 0u;; match_skip += bkey::kTile) {
+        if (tid == 0u) {
+            uint32_t seen = 0u, t_cnt = 0u, mx = 0u, more = 0u;
+            for (uint32_t p = m; p < M; ++p) {
+                const QsaTokMeta tp = tok_dev[p];
+                if (tp.slot != my_slot) continue;
+                if (seen < match_skip) {
+                    ++seen;
+                    continue;
+                }
+                if (t_cnt == bkey::kTile) {
+                    more = 1u;
+                    break;
+                }
+                L.tok_idx[t_cnt] = p;
+                L.nc[t_cnt] = tp.n_complete;
+                if (tp.n_complete > block_budget && tp.n_complete > mx) mx = tp.n_complete;
+                ++t_cnt;
+            }
+            s_cnt = t_cnt;
+            s_max_nc = mx;
+            s_has_more = more;
+        }
+        __syncthreads();
+        const uint32_t tile_cnt = s_cnt;
+        const uint32_t max_nc = s_max_nc;
+        const bool more = (s_has_more != 0u);
+        if (tile_cnt > 0u && b_start < max_nc) {
+            quant_tile_i8(q_idx_bf16, L, tile_cnt, inv_sqrt_d, tid);
+            __syncthreads();
+            score_tile_i8(pv, my_slot, qsa_layer_idx, L, tile_cnt, max_nc, b_start, stride,
+                          scores, score_stride, block_budget, tid);
+        }
+        if (!more) break;
+        __syncthreads();
+    }
+}
+
+// Kernel 5-i8 (capture-safe verify spans, qsa_forward_verify_graph). Grid: (gx, B).
+__global__ void __launch_bounds__(kBlock) k_qsa_score_blocks_span_dev_i8(
+    const uint16_t* __restrict__ q_idx_bf16, QsaPoolView pv, float* __restrict__ scores,
+    uint32_t score_stride, const QsaTokMeta* __restrict__ tok_dev,
+    const QsaVerifySpan* __restrict__ spans_dev, uint32_t B, uint32_t idx_dim,
+    uint32_t block_budget, uint32_t qsa_layer_idx) {
+    __shared__ bkey::TileI8 L;
+    __shared__ uint32_t s_max_nc;
+
+    const uint32_t s = blockIdx.y;
+    const uint32_t b_start = blockIdx.x * kI8BlocksPerWG;
+    const uint32_t stride = uint32_t(gridDim.x) * kI8BlocksPerWG;
+    if (s >= B || b_start >= score_stride) return;
+    const QsaVerifySpan sp = spans_dev[s];
+    if (sp.M == 0u) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const float inv_sqrt_d = rsqrtf(float(idx_dim));
+
+    for (uint32_t t0 = 0u; t0 < sp.M; t0 += bkey::kTile) {
+        const uint32_t tile_m = min(bkey::kTile, sp.M - t0);
+        if (t0 != 0u) __syncthreads();
+        if (wave == 0u) {
+            const uint32_t nc = (lane < tile_m) ? tok_dev[sp.tok_off + t0 + lane].n_complete : 0u;
+            if (lane < tile_m) {
+                L.tok_idx[lane] = sp.tok_off + t0 + lane;
+                L.nc[lane] = nc;
+            }
+            uint32_t mx = (nc > block_budget) ? nc : 0u;
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) mx = max(mx, __shfl_xor(mx, off, 32));
+            if (lane == 0u) s_max_nc = mx;
+        }
+        __syncthreads();
+        const uint32_t max_nc = s_max_nc;
+        if (b_start < max_nc) {
+            quant_tile_i8(q_idx_bf16, L, tile_m, inv_sqrt_d, tid);
+            __syncthreads();
+            score_tile_i8(pv, sp.slot, qsa_layer_idx, L, tile_m, max_nc, b_start, stride, scores,
+                          score_stride, block_budget, tid);
+        }
+    }
+}
+
+inline void check_i8_shape(const QsaConfig& cfg, const QsaPoolView& pool) {
+    if (pool.kv_layout.bkey_int8 && (cfg.idx_heads != 4u || cfg.idx_dim != 128u)) {
+        throw std::runtime_error("qsa: int8 indexer block keys require idx_heads == 4 && idx_dim == 128");
     }
 }
 
@@ -3250,16 +3486,17 @@ __global__ void k_qsa_rollback_layer(QsaPoolView pv, uint32_t slot, uint32_t qsa
             const uint64_t blk_hi = uint64_t(page_idx + 1u) * pv.kv_layout.blocks_per_page;
             for (uint32_t b = first_dead_blk; b < pv.kv_layout.blocks_per_page; ++b) {
                 const uint64_t abs_blk = uint64_t(page_idx) * pv.kv_layout.blocks_per_page + b;
-                uint16_t* bk;
+                uint8_t* bk;
                 if (pv.host_tiered) {
                     const uint64_t gblk = ht_gblk(pv, slot, abs_blk);
                     if (abs_blk >= blk_hi || gblk >= pv.bkey_max_blocks) continue;
                     bk = ht_bkey_ptr(pv, slot, qsa_layer_idx, abs_blk);
                 } else {
-                    bk = reinterpret_cast<uint16_t*>(
-                        page + page_bkey_off(pv.kv_layout, qsa_layer_idx, b));
+                    bk = page + page_bkey_off(pv.kv_layout, qsa_layer_idx, b);
                 }
-                if (tid < idx_dim) bk[tid] = 0u;
+                // Zero the whole record (bf16 keys, or int8 codes + scale): score 0.
+                const uint32_t rec_words = pv.kv_layout.bkey_rec_bytes >> 2;
+                if (tid < rec_words) reinterpret_cast<uint32_t*>(bk)[tid] = 0u;
             }
         }
     }
@@ -3633,12 +3870,21 @@ void qsa_forward(rt::Device& d, rt::StreamHandle s, const QsaConfig& cfg,
         (dbg && dbg->scores) ? dbg->score_stride : max_n_complete;
 
     if (need_score) {
-        const uint32_t n_blk_tiles = (max_n_complete + 7u) / 8u;
-        const size_t q_lds_bytes =
-            size_t(16u) * cfg.idx_heads * cfg.idx_dim * sizeof(uint16_t);
-        EMBER_QSA_LAUNCH(k_qsa_score_blocks, dim3(n_blk_tiles, n_slots), dim3(kBlock), q_lds_bytes,
-                         st, q_idx_bf16, pool, score_dst, score_stride, inl, span_dev, tok_dev,
-                         n_slots, cfg.idx_heads, cfg.idx_dim, cfg.qsa_layer_idx);
+        if (pool.kv_layout.bkey_int8) {
+            check_i8_shape(cfg, pool);
+            const uint32_t n_blk_tiles = (max_n_complete + kI8BlocksPerWG - 1u) / kI8BlocksPerWG;
+            EMBER_QSA_LAUNCH(k_qsa_score_blocks_i8, dim3(n_blk_tiles, n_slots), dim3(kBlock), 0,
+                             st, q_idx_bf16, pool, score_dst, score_stride, inl, span_dev,
+                             tok_dev, n_slots, cfg.idx_dim, cfg.qsa_layer_idx);
+        } else {
+            const uint32_t n_blk_tiles = (max_n_complete + 7u) / 8u;
+            const size_t q_lds_bytes =
+                size_t(16u) * cfg.idx_heads * cfg.idx_dim * sizeof(uint16_t);
+            EMBER_QSA_LAUNCH(k_qsa_score_blocks, dim3(n_blk_tiles, n_slots), dim3(kBlock),
+                             q_lds_bytes, st, q_idx_bf16, pool, score_dst, score_stride, inl,
+                             span_dev, tok_dev, n_slots, cfg.idx_heads, cfg.idx_dim,
+                             cfg.qsa_layer_idx);
+        }
 
         int32_t* sel_dst = (dbg && dbg->selected_blocks) ? dbg->selected_blocks : selected_blocks;
         EMBER_QSA_LAUNCH(k_qsa_radix_select, dim3(M_total), dim3(kRadixBlock), 0, st, score_dst,
@@ -3775,16 +4021,26 @@ void qsa_forward_graph(rt::Device& d, rt::StreamHandle s, const QsaConfig& cfg,
 
     // 5 & 6. Indexer block scoring + top-k radix select (when sparse)
     if (is_sparse) {
-        const uint32_t n_blk_tiles = std::min<uint32_t>((block_bucket + 7u) / 8u, 4096u);
-        const uint32_t gx = embdev::rdna4_wave_pad_x(n_blk_tiles, M, kBlock);
-        const size_t score_smem =
-            (M > 1u && cfg.idx_heads == 4u && cfg.idx_dim == 128u)
-                ? size_t(std::min(M, kScoreTokTile)) * cfg.idx_heads * cfg.idx_dim *
-                      sizeof(uint16_t)
-                : 0u;
-        EMBER_QSA_LAUNCH(k_qsa_score_blocks_dev, dim3(gx, M), dim3(kBlock), score_smem,
-                         st, q_idx_bf16, pool, idx_scores, block_bucket, tok_dev, M, cfg.idx_heads,
-                         cfg.idx_dim, cfg.block_budget, cfg.qsa_layer_idx);
+        if (pool.kv_layout.bkey_int8) {
+            check_i8_shape(cfg, pool);
+            const uint32_t n_blk_tiles = std::min<uint32_t>(
+                (block_bucket + kI8BlocksPerWG - 1u) / kI8BlocksPerWG, 4096u);
+            const uint32_t gx = embdev::rdna4_wave_pad_x(n_blk_tiles, M, kBlock);
+            EMBER_QSA_LAUNCH(k_qsa_score_blocks_dev_i8, dim3(gx, M), dim3(kBlock), 0, st,
+                             q_idx_bf16, pool, idx_scores, block_bucket, tok_dev, M, cfg.idx_dim,
+                             cfg.block_budget, cfg.qsa_layer_idx);
+        } else {
+            const uint32_t n_blk_tiles = std::min<uint32_t>((block_bucket + 7u) / 8u, 4096u);
+            const uint32_t gx = embdev::rdna4_wave_pad_x(n_blk_tiles, M, kBlock);
+            const size_t score_smem =
+                (M > 1u && cfg.idx_heads == 4u && cfg.idx_dim == 128u)
+                    ? size_t(std::min(M, kScoreTokTile)) * cfg.idx_heads * cfg.idx_dim *
+                          sizeof(uint16_t)
+                    : 0u;
+            EMBER_QSA_LAUNCH(k_qsa_score_blocks_dev, dim3(gx, M), dim3(kBlock), score_smem, st,
+                             q_idx_bf16, pool, idx_scores, block_bucket, tok_dev, M, cfg.idx_heads,
+                             cfg.idx_dim, cfg.block_budget, cfg.qsa_layer_idx);
+        }
         rec(2);
 
         EMBER_QSA_LAUNCH(k_qsa_radix_select, dim3(M), dim3(kRadixBlock), 0, st, idx_scores, M,
@@ -3914,16 +4170,26 @@ void qsa_forward_verify_graph(rt::Device& d, rt::StreamHandle s, const QsaConfig
 
     // 5 & 6. Indexer block scoring (span-batched) + top-k radix select (when sparse)
     if (is_sparse) {
-        const uint32_t n_blk_tiles = std::min<uint32_t>((block_bucket + 7u) / 8u, 4096u);
-        const uint32_t gx = embdev::rdna4_wave_pad_x(n_blk_tiles, B, kBlock);
-        const size_t score_smem =
-            (M_total > 1u && cfg.idx_heads == 4u && cfg.idx_dim == 128u)
-                ? size_t(std::min(M_total, kScoreTokTile)) * cfg.idx_heads * cfg.idx_dim *
-                      sizeof(uint16_t)
-                : 0u;
-        EMBER_QSA_LAUNCH(k_qsa_score_blocks_span_dev, dim3(gx, B), dim3(kBlock), score_smem,
-                         st, q_idx_bf16, pool, idx_scores, block_bucket, tok_dev, spans_dev, B,
-                         cfg.idx_heads, cfg.idx_dim, cfg.block_budget, cfg.qsa_layer_idx);
+        if (pool.kv_layout.bkey_int8) {
+            check_i8_shape(cfg, pool);
+            const uint32_t n_blk_tiles = std::min<uint32_t>(
+                (block_bucket + kI8BlocksPerWG - 1u) / kI8BlocksPerWG, 4096u);
+            const uint32_t gx = embdev::rdna4_wave_pad_x(n_blk_tiles, B, kBlock);
+            EMBER_QSA_LAUNCH(k_qsa_score_blocks_span_dev_i8, dim3(gx, B), dim3(kBlock), 0, st,
+                             q_idx_bf16, pool, idx_scores, block_bucket, tok_dev, spans_dev, B,
+                             cfg.idx_dim, cfg.block_budget, cfg.qsa_layer_idx);
+        } else {
+            const uint32_t n_blk_tiles = std::min<uint32_t>((block_bucket + 7u) / 8u, 4096u);
+            const uint32_t gx = embdev::rdna4_wave_pad_x(n_blk_tiles, B, kBlock);
+            const size_t score_smem =
+                (M_total > 1u && cfg.idx_heads == 4u && cfg.idx_dim == 128u)
+                    ? size_t(std::min(M_total, kScoreTokTile)) * cfg.idx_heads * cfg.idx_dim *
+                          sizeof(uint16_t)
+                    : 0u;
+            EMBER_QSA_LAUNCH(k_qsa_score_blocks_span_dev, dim3(gx, B), dim3(kBlock), score_smem,
+                             st, q_idx_bf16, pool, idx_scores, block_bucket, tok_dev, spans_dev, B,
+                             cfg.idx_heads, cfg.idx_dim, cfg.block_budget, cfg.qsa_layer_idx);
+        }
         EMBER_QSA_LAUNCH(k_qsa_radix_select, dim3(M_total), dim3(kRadixBlock), 0, st, idx_scores,
                          M_total, block_bucket, nullptr, empty_inl, tok_dev, true, cfg.block_budget,
                          selected_blocks);

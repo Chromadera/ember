@@ -103,6 +103,7 @@ struct ExpertPlacementPlan {
     uint32_t resident_experts = 0;
     uint32_t cold_experts = 0;
     bool     all_resident = true;
+    bool     resident_packed = false; // all-resident experts packed per-expert [gate|up|down] (EMBER_EXPERT_PACK)
     bool     used_profile = false;
 };
 
