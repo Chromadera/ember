@@ -9,6 +9,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <iterator>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -119,6 +120,9 @@ const char* kv_name(KvType kv) {
     return "?";
 }
 
+// Block-key record format for every fixture built below (KvLayout::bkey_int8).
+static bool g_bkey_int8 = false;
+
 struct PoolFixture {
     VramArena arena;
     TokenPool pool;
@@ -129,7 +133,7 @@ struct PoolFixture {
                 KvStorageMode mode = KvStorageMode::VramOnly, uint32_t hot_blocks = 640)
         : arena(dev,
                 [&] {
-                    const KvLayout kvl = kv_layout_for(spec, kv);
+                    const KvLayout kvl = kv_layout_for(spec, kv, g_bkey_int8);
                     const uint64_t gran = 2ull << 20;
                     const uint64_t pg_gran = kvl.page_granules(gran);
                     const uint64_t n_pages = uint64_t(kvl.pages_for(max_ctx)) + 2u;
@@ -147,6 +151,7 @@ struct PoolFixture {
                    pc.max_ctx_tokens = max_ctx;
                    pc.storage_mode = mode;
                    pc.hot_blocks_per_layer = hot_blocks;
+                   pc.bkey_int8 = g_bkey_int8;
                    return pc;
                }()),
           states(dev, spec, 1, "qsa_pf_st"),
@@ -279,35 +284,52 @@ bool run_parity_case(rt::Device& dev, const char* name, KvType kv, uint32_t nh, 
     const auto m_pf = compare_vecs(o_ref_pf, o_got_pf);
     const auto m_dec = compare_vecs(o_ref_dec, o_got_dec);
 
-    double sel_match_pct = 100.0;
+    double sel_match_pct = 100.0; // positional (list order) match
+    double sel_set_pct = 100.0;   // top-k SET overlap (order-insensitive)
     if (check_sel_blocks) {
         std::vector<int32_t> s_ref(size_t(total_T) * cfg.block_budget);
         std::vector<int32_t> s_got(size_t(total_T) * cfg.block_budget);
         dev.memcpy_d2h(s_ref.data(), d_sel_ref.ptr(), s_ref.size() * sizeof(int32_t));
         dev.memcpy_d2h(s_got.data(), d_sel_got.ptr(), s_got.size() * sizeof(int32_t));
-        size_t exact = 0, total_checked = 0;
+        size_t exact = 0, total_checked = 0, in_set = 0;
         for (uint32_t t = 0; t < total_T; ++t) {
             const uint32_t nc = (t + 1u) / cfg.block_size;
             if (nc <= cfg.block_budget) continue;
-            for (uint32_t b = 0; b < cfg.block_budget; ++b) {
+            std::vector<int32_t> a(s_ref.begin() + ptrdiff_t(size_t(t) * cfg.block_budget),
+                                   s_ref.begin() + ptrdiff_t(size_t(t + 1u) * cfg.block_budget));
+            std::vector<int32_t> b(s_got.begin() + ptrdiff_t(size_t(t) * cfg.block_budget),
+                                   s_got.begin() + ptrdiff_t(size_t(t + 1u) * cfg.block_budget));
+            for (uint32_t i = 0; i < cfg.block_budget; ++i) {
                 ++total_checked;
-                if (s_ref[size_t(t) * cfg.block_budget + b] ==
-                    s_got[size_t(t) * cfg.block_budget + b]) {
-                    ++exact;
-                }
+                if (a[i] == b[i]) ++exact;
             }
+            std::sort(a.begin(), a.end());
+            std::sort(b.begin(), b.end());
+            std::vector<int32_t> both;
+            std::set_intersection(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(both));
+            in_set += both.size();
         }
-        if (total_checked > 0) sel_match_pct = 100.0 * double(exact) / double(total_checked);
+        if (total_checked > 0) {
+            sel_match_pct = 100.0 * double(exact) / double(total_checked);
+            sel_set_pct = 100.0 * double(in_set) / double(total_checked);
+        }
     }
 
     // BF16-WMMA dense path quantises Q/P to bf16 -> expect cos >= 0.9999; decode handoff >= 0.99999.
+    // bf16 block keys: the prefill and decode selections must agree position by position.
+    // int8 block keys: both paths quantise identically (int8 WMMA / sdot4, exact int32 dots),
+    // so the lists are expected to match too; the order-insensitive set overlap is the
+    // tolerance metric (a boundary block may still move through the fp32 scale multiply).
+    const double sel_thresh = g_bkey_int8 ? 99.0 : 99.9;
+    const double sel_metric = g_bkey_int8 ? sel_set_pct : sel_match_pct;
     const bool ok = (m_pf.nans == 0 && m_dec.nans == 0 &&
                      m_pf.cos >= 0.9995 && m_dec.cos >= 0.9999 &&
-                     (!check_sel_blocks || sel_match_pct >= 99.9));
+                     (!check_sel_blocks || sel_metric >= sel_thresh));
 
-    std::printf("[%s] %-22s kv=%-5s T=%u+%u dec=%u | pf_cos=%.7f max=%.2e | dec_cos=%.7f max=%.2e | blk_eq=%.2f%%\n",
-                ok ? "PASS" : "FAIL", name, kv_name(kv), chunk1, chunk2, decode_steps,
-                m_pf.cos, m_pf.max_abs, m_dec.cos, m_dec.max_abs, sel_match_pct);
+    std::printf("[%s] %-22s kv=%-5s keys=%-4s T=%u+%u dec=%u | pf_cos=%.7f max=%.2e | dec_cos=%.7f max=%.2e | blk_eq=%.2f%% set=%.2f%%\n",
+                ok ? "PASS" : "FAIL", name, kv_name(kv), g_bkey_int8 ? "i8" : "bf16", chunk1,
+                chunk2, decode_steps, m_pf.cos, m_pf.max_abs, m_dec.cos, m_dec.max_abs,
+                sel_match_pct, sel_set_pct);
     return ok;
 }
 
@@ -319,6 +341,141 @@ bool run_parity_case(rt::Device& dev, const char* name, KvType kv, uint32_t nh, 
 // prefill that crosses the 2048 sparse boundary, so the sparse path and the
 // 16 decode steps really do evict and promote.
 // ---------------------------------------------------------------------------
+// int8 block keys vs bf16 block keys on the SAME random stream (decode path,
+// batches of 16): indexer score cosine over the visible blocks of the final
+// batch, mean top-k set overlap over every sparse token, and attention output
+// cosine. This is the quantisation-error check for KvLayout::bkey_int8 (the
+// oracle vectors of hip_test_qsa need torch, which the build box lacks).
+bool run_i8_vs_bf16_case(rt::Device& dev, const char* name, KvType kv, uint32_t nh, uint32_t nkv,
+                         uint32_t total_T, uint32_t seed) {
+    const ModelSpec spec = make_qsa_spec(nh, nkv, total_T + 256u);
+    const kern::QsaConfig cfg = kern::QsaConfig::from_spec(spec, 0, kv);
+    std::mt19937 rng(seed);
+    const size_t qg_row = size_t(nh) * 2u * cfg.head_dim;
+    const size_t kv_row = size_t(nkv) * cfg.head_dim;
+    const size_t idx_row = size_t(cfg.idx_heads + 1u) * cfg.idx_dim;
+    const size_t out_row = size_t(nh) * cfg.head_dim_v;
+    auto h_qg = rand_vec(rng, size_t(total_T) * qg_row, -0.7f, 0.7f);
+    auto h_k = rand_vec(rng, size_t(total_T) * kv_row, -0.7f, 0.7f);
+    auto h_v = rand_vec(rng, size_t(total_T) * kv_row, -0.7f, 0.7f);
+    auto h_idx = rand_vec(rng, size_t(total_T) * idx_row, -0.7f, 0.7f);
+    auto h_qn = rand_vec(rng, cfg.head_dim, 0.7f, 1.3f);
+    auto h_kn = rand_vec(rng, cfg.head_dim, 0.7f, 1.3f);
+    auto h_iqn = rand_vec(rng, cfg.idx_dim, 0.7f, 1.3f);
+    auto h_ikn = rand_vec(rng, cfg.idx_dim, 0.7f, 1.3f);
+    auto alloc_copy = [&](const std::vector<float>& v, const char* nm) {
+        ScopedBuf b(dev, v.size() * sizeof(float), nm);
+        dev.memcpy_h2d(b.ptr(), v.data(), v.size() * sizeof(float));
+        return b;
+    };
+    auto d_qg = alloc_copy(h_qg, "qg");
+    auto d_k = alloc_copy(h_k, "k");
+    auto d_v = alloc_copy(h_v, "v");
+    auto d_idx = alloc_copy(h_idx, "idx");
+    auto d_qn = alloc_copy(h_qn, "qn");
+    auto d_kn = alloc_copy(h_kn, "kn");
+    auto d_iqn = alloc_copy(h_iqn, "iqn");
+    auto d_ikn = alloc_copy(h_ikn, "ikn");
+    kern::QsaNormWeights w{d_qn.as_const<float>(), d_kn.as_const<float>(),
+                           d_iqn.as_const<float>(), d_ikn.as_const<float>()};
+
+    const uint32_t step = 16u;
+    const uint32_t max_nc = (total_T + cfg.block_size - 1u) / cfg.block_size;
+    const uint32_t score_stride = (max_nc + 3u) & ~3u;
+    const uint32_t last_pos = (total_T > step) ? ((total_T - 1u) / step) * step : 0u;
+    const uint32_t last_m = total_T - last_pos;
+
+    struct Run {
+        std::vector<float> out, scores;
+        std::vector<int32_t> sel;
+    };
+    auto run_mode = [&](bool keys_i8) {
+        const bool saved = g_bkey_int8;
+        g_bkey_int8 = keys_i8;
+        PoolFixture fix(dev, spec, kv, total_T + 256u);
+        g_bkey_int8 = saved;
+        fix.pool.append(0, total_T);
+        const size_t ws_bytes = kern::qsa_workspace_bytes(cfg, step, total_T + 256u);
+        ScopedBuf d_ws(dev, ws_bytes, "ws_i8");
+        ScopedBuf d_out(dev, size_t(total_T) * out_row * sizeof(float), "out_i8");
+        ScopedBuf d_sel(dev, size_t(total_T) * cfg.block_budget * sizeof(int32_t), "sel_i8");
+        ScopedBuf d_sc(dev, size_t(step) * score_stride * sizeof(float), "sc_i8");
+        (void)hipMemset(d_sc.ptr(), 0, size_t(step) * score_stride * sizeof(float));
+        (void)hipMemset(d_sel.ptr(), 0xFF, size_t(total_T) * cfg.block_budget * sizeof(int32_t));
+        for (uint32_t pos = 0; pos < total_T; pos += step) {
+            const uint32_t m = std::min(step, total_T - pos);
+            kern::QsaDebugOut dbg{};
+            dbg.selected_blocks = d_sel.as<int32_t>() + size_t(pos) * cfg.block_budget;
+            if (pos == last_pos) {
+                dbg.scores = d_sc.as<float>();
+                dbg.score_stride = score_stride;
+                dbg.force_score_always = true;
+            }
+            kern::qsa_forward(dev, nullptr, cfg, fix.pv, 0, pos, m, w,
+                              d_qg.as_const<float>() + size_t(pos) * qg_row,
+                              d_k.as_const<float>() + size_t(pos) * kv_row,
+                              d_v.as_const<float>() + size_t(pos) * kv_row,
+                              d_idx.as_const<float>() + size_t(pos) * idx_row,
+                              d_out.as<float>() + size_t(pos) * out_row, d_ws.ptr(), ws_bytes,
+                              &dbg);
+        }
+        dev.sync_device();
+        Run r;
+        r.out.resize(size_t(total_T) * out_row);
+        r.sel.resize(size_t(total_T) * cfg.block_budget);
+        r.scores.resize(size_t(step) * score_stride);
+        dev.memcpy_d2h(r.out.data(), d_out.ptr(), r.out.size() * sizeof(float));
+        dev.memcpy_d2h(r.sel.data(), d_sel.ptr(), r.sel.size() * sizeof(int32_t));
+        dev.memcpy_d2h(r.scores.data(), d_sc.ptr(), r.scores.size() * sizeof(float));
+        return r;
+    };
+    const Run ref = run_mode(false);
+    const Run got = run_mode(true);
+
+    // Score cosine / max rel error over the visible blocks of the final batch.
+    double dot = 0.0, nr = 0.0, ng = 0.0, max_rel = 0.0;
+    for (uint32_t t = 0; t < last_m; ++t) {
+        const uint32_t n_vis = (last_pos + t + 1u) / cfg.block_size;
+        for (uint32_t b = 0; b < n_vis; ++b) {
+            const double r = ref.scores[size_t(t) * score_stride + b];
+            const double g = got.scores[size_t(t) * score_stride + b];
+            dot += r * g;
+            nr += r * r;
+            ng += g * g;
+            if (std::fabs(r) > 1e-3) max_rel = std::max(max_rel, std::fabs(g - r) / std::fabs(r));
+        }
+    }
+    const double sc_cos = (nr > 0.0 && ng > 0.0) ? dot / std::sqrt(nr * ng) : 1.0;
+
+    // Mean top-k overlap over sparse tokens.
+    double ov_sum = 0.0;
+    uint32_t ov_n = 0;
+    for (uint32_t t = 0; t < total_T; ++t) {
+        const uint32_t nc = (t + 1u) / cfg.block_size;
+        if (nc <= cfg.block_budget) continue;
+        std::vector<int32_t> a(ref.sel.begin() + ptrdiff_t(size_t(t) * cfg.block_budget),
+                               ref.sel.begin() + ptrdiff_t(size_t(t + 1u) * cfg.block_budget));
+        std::vector<int32_t> b(got.sel.begin() + ptrdiff_t(size_t(t) * cfg.block_budget),
+                               got.sel.begin() + ptrdiff_t(size_t(t + 1u) * cfg.block_budget));
+        std::sort(a.begin(), a.end());
+        std::sort(b.begin(), b.end());
+        std::vector<int32_t> both;
+        std::set_intersection(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(both));
+        ov_sum += double(both.size()) / double(cfg.block_budget);
+        ++ov_n;
+    }
+    const double overlap = ov_n > 0 ? ov_sum / double(ov_n) : 1.0;
+    const auto m_out = compare_vecs(ref.out, got.out);
+
+    const bool ok = (m_out.nans == 0 && sc_cos >= 0.9999 && overlap >= 0.97 && m_out.cos >= 0.999);
+    (void)max_rel; // relative error is dominated by near-zero relu outputs; cosine is the metric
+    std::printf("[%s] %-22s kv=%-5s T=%u | int8 vs bf16 keys: score_cos=%.7f | "
+                "topk_overlap=%.4f (%u sparse tok) | out_cos=%.7f max=%.2e\n",
+                ok ? "PASS" : "FAIL", name, kv_name(kv), total_T, sc_cos, overlap, ov_n,
+                m_out.cos, m_out.max_abs);
+    return ok;
+}
+
 bool run_host_tiered_parity(rt::Device& dev, const char* name, KvType kv, uint32_t nh,
                             uint32_t nkv, uint32_t chunk1, uint32_t chunk2, uint32_t decode_steps,
                             uint32_t hot_blocks, uint32_t seed) {
@@ -583,6 +740,9 @@ int main() {
     std::printf("Device: %s (%s)\n", dev.info().name.c_str(), dev.info().gcn_arch.c_str());
 
     int fails = 0;
+    for (int key_mode = 0; key_mode < 2; ++key_mode) {
+    g_bkey_int8 = (key_mode == 1);
+    std::printf("--- block keys: %s ---\n", g_bkey_int8 ? "int8 + fp32 scale" : "bf16");
     for (KvType kv : {KvType::BF16, KvType::Q8, KvType::NVFP4}) {
         const uint32_t kseed = 100u + uint32_t(kv) * 50u;
         fails += !run_parity_case(dev, "dense_T17", kv, 16, 2, 17, 0, 16, false, kseed + 1);
@@ -592,7 +752,6 @@ int main() {
         fails += !run_parity_case(dev, "sparse_split_2101+127", kv, 8, 2, 2101, 127, 16, true, kseed + 5);
         fails += !run_parity_case(dev, "sparse_g8_2055+30", kv, 16, 2, 2055, 30, 16, true, kseed + 6);
     }
-    fails += !run_determinism_and_ws(dev);
 
     // Track C: HostTiered KV through prefill (crosses the 2048 sparse boundary,
     // non-block-aligned split chunk, and cold partial-leading-block write-through)
@@ -608,12 +767,27 @@ int main() {
         fails += !run_host_tiered_parity(dev, "hosttiered_sparse_2055", kv, 16, 2, 2055, 0, 16,
                                          640u, kseed + 3);
     }
+    } // key_mode
+    g_bkey_int8 = false;
+    fails += !run_determinism_and_ws(dev);
 
+    // int8 block keys vs bf16 block keys, same stream (quantisation error of the indexer).
     for (KvType kv : {KvType::BF16, KvType::Q8, KvType::NVFP4}) {
-        run_bench(dev, kv, 512);
-        run_bench(dev, kv, 2048);
-        run_bench(dev, kv, 4096);
+        const uint32_t kseed = 900u + uint32_t(kv) * 11u;
+        fails += !run_i8_vs_bf16_case(dev, "i8_vs_bf16_2200", kv, 8, 2, 2200, kseed);
+        fails += !run_i8_vs_bf16_case(dev, "i8_vs_bf16_4100", kv, 16, 2, 4100, kseed + 1);
     }
+
+    for (int key_mode = 0; key_mode < 2; ++key_mode) {
+        g_bkey_int8 = (key_mode == 1);
+        std::printf("--- bench, block keys: %s ---\n", g_bkey_int8 ? "int8" : "bf16");
+        for (KvType kv : {KvType::BF16, KvType::Q8, KvType::NVFP4}) {
+            run_bench(dev, kv, 512);
+            run_bench(dev, kv, 2048);
+            run_bench(dev, kv, 4096);
+        }
+    }
+    g_bkey_int8 = false;
 
     if (fails > 0) {
         std::printf("FAIL: %d QSA prefill tests failed\n", fails);
