@@ -43,7 +43,8 @@ struct RawImage {
     std::vector<uint8_t> rgb; // size == width * height * 3
 };
 
-// Load/decode PNG/JPEG/BMP/TGA/PNM into RGB24. Headers over `max_pixels`
+// Load/decode PNG/JPEG/BMP/TGA/PNM/GIF (stb_image) or WebP (libwebp, when the
+// build has it — see EMBER_WEBP) into RGB24. Headers over `max_pixels`
 // (0 = built-in default) are rejected before the decode allocation.
 RawImage load_image_file(const std::string& path, uint64_t max_pixels = 0);
 RawImage load_image_memory(const uint8_t* data, size_t len, uint64_t max_pixels = 0);
@@ -108,6 +109,13 @@ public:
                                                        rt::StreamHandle stream,
                                                        VisionVramLender lender = {});
 
+    // Open a CPU-only encoder: weights stay in host RAM and the whole ViT runs on a
+    // persistent thread pool (AVX-512 / AVX2+FMA / scalar), so no VRAM is used at all.
+    // n_threads == 0 picks the physical-core count (capped to 16). Slower than the
+    // GPU path but leaves every byte of VRAM to the LLM.
+    static std::unique_ptr<VisionEncoder> open_cpu(const std::string& mmproj_or_fitq_path,
+                                                   uint32_t n_threads = 0);
+
     // Returns true if `path` is a FITQ file/directory containing embedded model.visual.*
     // tensors. When non-null, `est_vram_bytes` receives the estimated persistent VRAM footprint.
     static bool has_embedded_vision(const std::string& path, uint64_t* est_vram_bytes = nullptr);
@@ -121,6 +129,13 @@ public:
     uint64_t          vram_bytes() const;
     uint64_t          estimated_vram_bytes() const;
     bool              is_elastic() const;
+
+    // CPU-only mode (open_cpu): host weight bytes, pool size, and the GEMM ISA tier
+    // ("avx512" | "avx2" | "scalar"). host_bytes()/cpu_threads() are 0 for GPU encoders.
+    bool              is_cpu() const;
+    uint64_t          host_bytes() const;
+    uint32_t          cpu_threads() const;
+    const char*       cpu_isa() const;
 
     // Validate compatibility with an LLM ModelSpec (throws if projection_dim != hidden).
     void validate_for_model(const ModelSpec& model_spec) const;

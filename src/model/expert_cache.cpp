@@ -697,6 +697,59 @@ void ExpertCache::init(rt::Device& dev, const GgufFile& gguf, const ModelSpec& s
         plan_.cold_store_anon = false;
         throw_if_host_kv_exceeds_budget(plan_, host_budget_bytes, mem_avail);
 
+        // Optional per-expert contiguous packing (EMBER_EXPERT_PACK=1): one VRAM
+        // slab per layer laid out as [E][gate | up | down] (the hybrid slot layout,
+        // metas_[il].{up_off, down_off, slot_bytes}) instead of three merged
+        // [E][...] tensors 144 MiB apart, so one expert's three matrices sit in one
+        // ~1.7 MiB run. Measured on an RX 7900 XTX (35B NVFP4, all resident, MTP):
+        // no decode difference vs the merged layout (173.9 vs 175.2 tok/s, noise),
+        // ~3 s slower load (30k small H2D copies), so it stays opt-in for experiments.
+        const char* pack_env = std::getenv("EMBER_EXPERT_PACK");
+        const bool pack_slots = (pack_env != nullptr && std::strcmp(pack_env, "0") != 0);
+        if (pack_slots) {
+            full_exps_dev_.reserve(size_t(n_layers_));
+            for (uint32_t il = 0; il < n_layers_; ++il) {
+                const std::string p = "blk." + std::to_string(il) + ".";
+                const auto& m = metas_[il];
+                if (m.slot_bytes == 0ull || m.up_off < m.gate_bytes ||
+                    m.down_off < m.up_off + m.up_bytes || m.slot_bytes < m.down_off + m.down_bytes) {
+                    throw std::runtime_error("expert_cache: invalid expert slot layout for " + p);
+                }
+                const uint64_t slab_bytes = uint64_t(n_experts_) * m.slot_bytes;
+                rt::DeviceBuffer slab =
+                    dev.alloc(slab_bytes, "expert.slab." + p, rt::MemClass::Expert);
+                auto* base = static_cast<uint8_t*>(slab.dev);
+                host_slots_[il].resize(size_t(n_experts_) + 1u);
+                for (uint32_t e = 0; e < n_experts_; ++e) {
+                    const cpu::HostExpert& he = host_experts_[il][e];
+                    uint8_t* dst = base + uint64_t(e) * m.slot_bytes;
+                    dev.memcpy_h2d(dst, he.gate, m.gate_bytes);
+                    dev.memcpy_h2d(dst + m.up_off, he.up, m.up_bytes);
+                    dev.memcpy_h2d(dst + m.down_off, he.down, m.down_bytes);
+                    host_slots_[il][e] = make_staged_slot(il, e, dst);
+                    resident_mask_[il][e] = 1u;
+                }
+                // Reclaim the clean file-backed page cache of the three source tensors
+                // (same as the legacy path) once the synchronous H2D copies completed.
+                for (const char* suf :
+                     {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+                    if (const GgufTensorInfo* info = gguf.find_tensor(p + suf)) {
+                        const TensorView tv = gguf.tensor_view(*info);
+                        drop_interior_pages(tv.data, tv.nbytes);
+                    }
+                }
+                full_exps_dev_.push_back(std::move(slab));
+                host_slots_[il][n_experts_] = m.shared_slot;
+                layer_cold_count_[il] = 0u;
+
+                const uint64_t sb = uint64_t(host_slots_[il].size()) * sizeof(kern::MoESlot);
+                slots_dev_[il] = dev.alloc(sb, "moe_slots." + p, rt::MemClass::Expert);
+                dev.memcpy_h2d(slots_dev_[il].dev, host_slots_[il].data(), sb);
+            }
+            plan_.resident_packed = true;
+            return;
+        }
+
         full_exps_dev_.reserve(size_t(n_layers_) * 3u);
         for (uint32_t il = 0; il < n_layers_; ++il) {
             const std::string p = "blk." + std::to_string(il) + ".";

@@ -13,6 +13,7 @@ if(EMBER_ENABLE_HIP)
         ${CMAKE_CURRENT_LIST_DIR}/../src/model/engine_hip.hip
         ${CMAKE_CURRENT_LIST_DIR}/../src/model/engine.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../src/vision/vision_encoder.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../src/vision/vision_cpu.cpp
     )
     set_source_files_properties(
         ${CMAKE_CURRENT_LIST_DIR}/../src/model/engine_hip.hip
@@ -22,6 +23,13 @@ if(EMBER_ENABLE_HIP)
         PUBLIC ${CMAKE_CURRENT_LIST_DIR}/../include
     )
     target_link_libraries(ember_engine PUBLIC ember_hip ember_state ember_weights ember_dflash2)
+    if(EMBER_HAVE_WEBP)
+        target_link_libraries(ember_engine PRIVATE ember_webp)
+        set_source_files_properties(
+            ${CMAKE_CURRENT_LIST_DIR}/../src/vision/vision_encoder.cpp
+            PROPERTIES COMPILE_DEFINITIONS "EMBER_HAVE_WEBP=1"
+        )
+    endif()
     if(DEFINED EMBER_WARN_FLAGS)
         set_source_files_properties(
             ${CMAKE_CURRENT_LIST_DIR}/../src/cpu/cpu_moe.cpp
@@ -33,6 +41,7 @@ if(EMBER_ENABLE_HIP)
             ${CMAKE_CURRENT_LIST_DIR}/../src/model/engine_weights.cpp
             ${CMAKE_CURRENT_LIST_DIR}/../src/model/engine.cpp
             ${CMAKE_CURRENT_LIST_DIR}/../src/vision/vision_encoder.cpp
+            ${CMAKE_CURRENT_LIST_DIR}/../src/vision/vision_cpu.cpp
             PROPERTIES COMPILE_OPTIONS "${EMBER_WARN_FLAGS}"
         )
         set_source_files_properties(

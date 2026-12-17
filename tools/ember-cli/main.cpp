@@ -34,7 +34,8 @@ void print_usage(const char* argv0) {
               << "  --prompt, -p <text>       UTF-8 prompt text\n"
               << "  --prompt-file <path>      Read UTF-8 prompt text from file (for >32K prompts)\n"
               << "  --mmproj <path.gguf>      Multimodal vision projector GGUF\n"
-              << "  --image <path>            Image file (PNG/JPEG/BMP; repeatable, requires --mmproj)\n"
+              << "  --image <path>            Image file (PNG/JPEG/BMP/WebP; repeatable, requires --mmproj)\n"
+              << "  --vision-cpu              Encode images on the CPU only (no VRAM for the ViT)\n"
               << "  --tokens <id,id,...>      Explicit prompt token IDs\n"
               << "  --max-tokens <n>          Tokens to generate (default: 32)\n"
               << "  --kv-type <bf16|q8|nvfp4> KV cache format (default: bf16)\n"
@@ -54,6 +55,8 @@ void print_usage(const char* argv0) {
               << "  --mtp-model <path.gguf>   Standalone MTP GGUF (implies --mtp)\n"
               << "  --mtp-draft <1..5>        Max MTP draft tokens per round (default: 3)\n"
               << "  --mtp-fixed               Use fixed MTP draft depth (disable adaptive EMA)\n"
+              << "  --mtp-draft-vocab <n>     Score only the first n LM-head rows in MTP draft steps (0 = full)\n"
+              << "  --indexer-keys <int8|bf16> QSA indexer block-key storage (default: int8)\n"
               << "  --dflash2 <path>          Enable DFlash2 speculative decoding (HF dir or .fitq)\n"
               << "  --dflash2-block-size <N>  Max DFlash2 verify block width 2..8 (default: 8)\n"
               << "  --dflash2-codebooks-ram   Keep DFlash2 selector codebooks in pinned RAM\n"
@@ -117,6 +120,7 @@ int main(int argc, char** argv) {
     try {
         std::string model_path;
         std::string mmproj_path;
+        bool vision_cpu = false;
         std::vector<std::string> image_paths;
         std::string prompt;
         std::string tokens_csv;
@@ -159,6 +163,8 @@ int main(int argc, char** argv) {
                 mmproj_path = need_arg(i, "--mmproj");
             } else if (a == "--image") {
                 image_paths.push_back(need_arg(i, "--image"));
+            } else if (a == "--vision-cpu") {
+                vision_cpu = true;
             } else if (a == "--prompt" || a == "-p") {
                 prompt = need_arg(i, "--prompt");
             } else if (a == "--prompt-file") {
@@ -211,6 +217,13 @@ int main(int argc, char** argv) {
                 ecfg.mtp_max_draft = uint32_t(std::stoul(need_arg(i, "--mtp-draft")));
             } else if (a == "--mtp-fixed") {
                 ecfg.mtp_adaptive = false;
+            } else if (a == "--mtp-draft-vocab") {
+                ecfg.mtp_draft_vocab = uint32_t(std::stoul(need_arg(i, "--mtp-draft-vocab")));
+            } else if (a == "--indexer-keys") {
+                const std::string t = need_arg(i, "--indexer-keys");
+                if (t == "int8") ecfg.indexer_int8 = true;
+                else if (t == "bf16") ecfg.indexer_int8 = false;
+                else throw std::runtime_error("bad --indexer-keys (int8|bf16)");
             } else if (a == "--dflash2") {
                 ecfg.dflash2_model_path = need_arg(i, "--dflash2");
                 ecfg.enable_dflash2 = true;
@@ -291,8 +304,14 @@ int main(int argc, char** argv) {
         std::vector<ember::EncodedImage> encoded_images;
         if (!image_paths.empty()) {
             const auto t_v0 = std::chrono::steady_clock::now();
-            auto vstream = engine->device().make_stream();
-            auto vis = ember::VisionEncoder::open(mmproj_path, engine->device(), vstream);
+            ember::rt::StreamHandle vstream{};
+            std::unique_ptr<ember::VisionEncoder> vis;
+            if (vision_cpu) {
+                vis = ember::VisionEncoder::open_cpu(mmproj_path, ecfg.cpu_threads);
+            } else {
+                vstream = engine->device().make_stream();
+                vis = ember::VisionEncoder::open(mmproj_path, engine->device(), vstream);
+            }
             vis->validate_for_model(engine->spec());
             std::vector<ember::PreprocessedImage> pre_batch;
             pre_batch.reserve(image_paths.size());
@@ -308,10 +327,12 @@ int main(int argc, char** argv) {
             for (const auto& ei : encoded_images) tot_img_tok += ei.n_tokens();
             std::cerr << "[ember-vision] images=" << encoded_images.size()
                       << " tokens=" << tot_img_tok
+                      << " backend=" << (vis->is_cpu() ? "cpu" : "gpu")
                       << " vram_mib=" << (double(vis->vram_bytes()) / (1024.0 * 1024.0))
+                      << " host_mib=" << (double(vis->host_bytes()) / (1024.0 * 1024.0))
                       << " elapsed_ms=" << vis_ms << "\n";
             vis.reset();
-            engine->device().destroy_stream(vstream);
+            if (vstream) engine->device().destroy_stream(vstream);
         }
 
         if (print_mem) {

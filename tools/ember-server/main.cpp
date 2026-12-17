@@ -852,10 +852,18 @@ struct ServerContext {
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
 };
 
+// Prefill throughput over the tokens the GPU actually evaluated. prefill_ms
+// excludes the prefix-cache restore, so dividing the *whole* prompt by it
+// reports absurd rates (1e6 tok/s) on a cache hit that only prefills a tail.
+static double prompt_tps_of(const InferSummary& s) {
+    const uint64_t evaluated = s.prompt_tokens > s.cached_tokens ? s.prompt_tokens - s.cached_tokens : 0;
+    return s.prefill_ms > 0.0 ? double(evaluated) * 1000.0 / s.prefill_ms : 0.0;
+}
+
 static json::Object timings_json(const ServerContext& ctx, const InferSummary& s, const SpeculativeStats& spec0) {
     const double ttft_ms = s.restore_ms + s.prefill_ms;
     const double decode_tps = s.decode_ms > 0.0 ? double(s.generated_tokens) * 1000.0 / s.decode_ms : 0.0;
-    const double prompt_tps = s.prefill_ms > 0.0 ? double(s.prompt_tokens) * 1000.0 / s.prefill_ms : 0.0;
+    const double prompt_tps = prompt_tps_of(s);
     json::Object t{
         {"restore_ms", s.restore_ms},
         {"prefill_ms", s.prefill_ms},
@@ -906,7 +914,7 @@ static void record_activity(const ServerContext& ctx, const InferSummary& s, boo
     a.completion_tokens = s.generated_tokens;
     a.prompt_ms = s.prefill_ms;
     a.decode_ms = s.decode_ms;
-    a.prompt_tps = s.prefill_ms > 0.0 ? double(s.prompt_tokens) * 1000.0 / s.prefill_ms : 0.0;
+    a.prompt_tps = prompt_tps_of(s);
     a.decode_tps = s.decode_ms > 0.0 ? double(s.generated_tokens) * 1000.0 / s.decode_ms : 0.0;
     a.finish_reason = s.finish_reason;
     tel::record(a);
@@ -2243,6 +2251,7 @@ void print_usage(const char* argv0) {
               << "  --kv-type <bf16|q8|nvfp4>  KV cache format (default: nvfp4)\n"
               << "  --kv-tier <auto|host>      QSA KV placement (default: auto = pool decides; vram is a deprecated alias for auto)\n"
               << "  --kv-hot-blocks <n>        HostTiered VRAM hot blocks/layer (default: 4096)\n"
+              << "  --indexer-keys <int8|bf16> QSA indexer block-key storage (default: int8 = 144 B/block + sdot4 scoring)\n"
               << "  --max-ctx <n>              Shared KV context budget; 0 = auto (min(262144, model ctx_train))\n"
               << "  --prefill-chunk <n>        Prefill chunk window W (default: 2048)\n"
               << "  --slots <n>                Concurrent active slots/streams, 1..4 (default: 4; --streams is an alias)\n"
@@ -2255,6 +2264,8 @@ void print_usage(const char* argv0) {
               << "  --mtp-model <path.gguf>    MTP using a SEPARATE head attached to the model (implies --mtp)\n"
               << "  --mtp-draft <1..5>         Max MTP draft tokens (default: 3)\n"
               << "  --mtp-fixed                Disable adaptive MTP draft depth (always use --mtp-draft)\n"
+              << "  --mtp-draft-vocab <n>      Score only the first n LM-head rows in MTP draft steps (0 = full vocab;\n"
+              << "                             verify stays full-vocab and lossless; ignored with the screened head)\n"
               << "  --dflash2-block-size <N>   Max DFlash2 verify block width 2..8 (default: 8)\n"
               << "  --dflash2-codebooks-ram    Keep DFlash2 selector codebooks in pinned RAM\n"
               << "  --dflash2-fixed            Disable adaptive DFlash2 verify width\n"
@@ -2264,10 +2275,12 @@ void print_usage(const char* argv0) {
               << "  --no-vision                Disable mmproj auto-detection (text-only serving)\n"
               << "  --vision-resident          Keep vision projector permanently parked in VRAM\n"
               << "                             (default: elastic on-demand in hybrid/tight VRAM)\n"
+              << "  --vision-cpu               Run the vision projector on the CPU only (0 MiB VRAM;\n"
+              << "                             weights in host RAM, slower encode; uses --cpu-threads)\n"
               << "  --ngram-table <path>       External PLE n-gram table override (sharded BF16/FP8 dir or .gguf)\n"
               << "  --vram-cap-gib <float>     Cap engine VRAM budget in GiB\n"
               << "  --vram-reserve-mib <n>     VRAM reserve in MiB\n"
-              << "  --cpu-threads <n>          CPU threads for cold experts\n"
+              << "  --cpu-threads <n>          CPU threads for cold experts and --vision-cpu encoding\n"
               << "  --warm-cold                Pre-fault cold experts into host RAM on load\n"
               << "  --host-budget <GiB>        Total host RAM budget for cold experts + host KV (default: 0 = auto)\n"
               << "  --no-host-anon-cold        Keep cold experts in file-backed mmap (legacy; default: anonymous host store)\n"
@@ -2312,6 +2325,7 @@ int main(int argc, char** argv) {
         std::string mmproj_path;
         bool vision_auto = true;   // auto-detect a sibling mmproj unless --no-vision
         bool vision_resident = false; // --vision-resident forces permanent VRAM residency
+        bool vision_cpu = false;      // --vision-cpu runs the ViT on the host, no VRAM at all
         bool print_memory = false; // --print-memory: load, dump placement, exit
         std::string host = "127.0.0.1";
         int port = 7777;
@@ -2379,6 +2393,13 @@ int main(int argc, char** argv) {
             else if (a == "--mtp-model") { ecfg.mtp_model_path = need_arg(i, "--mtp-model"); ecfg.enable_mtp = true; }
             else if (a == "--mtp-draft") ecfg.mtp_max_draft = uint32_t(std::stoul(need_arg(i, "--mtp-draft")));
             else if (a == "--mtp-fixed") ecfg.mtp_adaptive = false;
+            else if (a == "--mtp-draft-vocab") ecfg.mtp_draft_vocab = uint32_t(std::stoul(need_arg(i, "--mtp-draft-vocab")));
+            else if (a == "--indexer-keys") {
+                const std::string t = need_arg(i, "--indexer-keys");
+                if (t == "int8") ecfg.indexer_int8 = true;
+                else if (t == "bf16") ecfg.indexer_int8 = false;
+                else { std::fprintf(stderr, "bad --indexer-keys (int8|bf16)\n"); return 2; }
+            }
             else if (a == "--dflash2") { ecfg.dflash2_model_path = need_arg(i, "--dflash2"); ecfg.enable_dflash2 = true; }
             else if (a == "--dflash2-block-size") ecfg.dflash2_max_verify = uint32_t(std::stoul(need_arg(i, "--dflash2-block-size")));
             else if (a == "--dflash2-codebooks-ram") ecfg.dflash2_codebooks_in_ram = true;
@@ -2387,6 +2408,7 @@ int main(int argc, char** argv) {
             else if (a == "--mmproj") mmproj_path = need_arg(i, "--mmproj");
             else if (a == "--no-vision") vision_auto = false;
             else if (a == "--vision-resident") vision_resident = true;
+            else if (a == "--vision-cpu") vision_cpu = true;
             else if (a == "--ngram-table") ecfg.ngram_table_path = need_arg(i, "--ngram-table");
             else if (a == "--print-memory") print_memory = true;
             else if (a == "--vram-cap-gib") ecfg.vram_cap_gib = std::stod(need_arg(i, "--vram-cap-gib"));
@@ -2415,6 +2437,9 @@ int main(int argc, char** argv) {
         }
 
         if (model_path.empty()) { print_usage(argv[0]); return 1; }
+        if (vision_cpu && vision_resident) {
+            throw std::runtime_error("--vision-cpu and --vision-resident are mutually exclusive");
+        }
         if (model_alias.empty()) {
             const size_t sl = model_path.find_last_of('/');
             model_alias = (sl == std::string::npos) ? model_path : model_path.substr(sl + 1);
@@ -2524,8 +2549,9 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Only pre-reserve persistent VisionEncoder VRAM when elastic vision is disabled.
-        if (!mmproj_path.empty() && !elastic_vision_allowed && vis_est_bytes > 0ull) {
+        // Only pre-reserve persistent VisionEncoder VRAM when elastic vision is disabled
+        // (and never for --vision-cpu, which touches no VRAM).
+        if (!mmproj_path.empty() && !elastic_vision_allowed && !vision_cpu && vis_est_bytes > 0ull) {
             const uint64_t mmproj_headroom_mib = ((vis_est_bytes + (1ull << 20) - 1ull) >> 20) + 192ull;
             const uint64_t base_res_mib = (ecfg.vram_reserve_mib > 0u) ? ecfg.vram_reserve_mib : 1024ull;
             ecfg.vram_reserve_mib = base_res_mib + mmproj_headroom_mib;
@@ -2554,34 +2580,43 @@ int main(int argc, char** argv) {
         std::unique_ptr<VisionEncoder> vision;
         if (!mmproj_path.empty()) {
             try {
-                vstream = engine->device().make_stream();
-                uint64_t live_free = 0ull, live_total = 0ull;
-                engine->device().vram_usage(live_free, live_total);
-                const bool use_elastic =
-                    force_elastic_vision ||
-                    (elastic_vision_allowed &&
-                     (engine->is_hybrid() || live_free < vis_est_bytes + (512ull << 20)));
-                if (use_elastic) {
-                    VisionVramLender lender{};
-                    Engine* eng_ptr = engine.get();
-                    lender.borrow = [eng_ptr](uint64_t need_b) -> uint64_t {
-                        return eng_ptr->borrow_vram_for_vision(need_b);
-                    };
-                    lender.restore = [eng_ptr]() {
-                        eng_ptr->restore_vram_after_vision();
-                    };
-                    vision = VisionEncoder::open_elastic(mmproj_path, engine->device(), vstream,
-                                                         std::move(lender));
+                if (vision_cpu) {
+                    vision = VisionEncoder::open_cpu(mmproj_path, ecfg.cpu_threads);
                     vision->validate_for_model(engine->spec());
-                    std::cerr << "[ember-server] loaded vision mmproj (elastic on-demand, 0 MiB idle VRAM, ~"
-                              << (double(vision->estimated_vram_bytes()) / (1024.0 * 1024.0))
-                              << " MiB on encode): " << mmproj_path << "\n";
+                    std::cerr << "[ember-server] loaded vision mmproj on CPU ("
+                              << vision->cpu_threads() << " threads, " << vision->cpu_isa()
+                              << ", " << ((vision->host_bytes() + (1ull << 20) - 1ull) >> 20)
+                              << " MiB host RAM, 0 MiB VRAM): " << mmproj_path << "\n";
                 } else {
-                    vision = VisionEncoder::open(mmproj_path, engine->device(), vstream);
-                    vision->validate_for_model(engine->spec());
-                    std::cerr << "[ember-server] loaded vision mmproj: " << mmproj_path
-                              << " (" << (double(vision->vram_bytes()) / (1024.0 * 1024.0))
-                              << " MiB VRAM)\n";
+                    vstream = engine->device().make_stream();
+                    uint64_t live_free = 0ull, live_total = 0ull;
+                    engine->device().vram_usage(live_free, live_total);
+                    const bool use_elastic =
+                        force_elastic_vision ||
+                        (elastic_vision_allowed &&
+                         (engine->is_hybrid() || live_free < vis_est_bytes + (512ull << 20)));
+                    if (use_elastic) {
+                        VisionVramLender lender{};
+                        Engine* eng_ptr = engine.get();
+                        lender.borrow = [eng_ptr](uint64_t need_b) -> uint64_t {
+                            return eng_ptr->borrow_vram_for_vision(need_b);
+                        };
+                        lender.restore = [eng_ptr]() {
+                            eng_ptr->restore_vram_after_vision();
+                        };
+                        vision = VisionEncoder::open_elastic(mmproj_path, engine->device(), vstream,
+                                                             std::move(lender));
+                        vision->validate_for_model(engine->spec());
+                        std::cerr << "[ember-server] loaded vision mmproj (elastic on-demand, 0 MiB idle VRAM, ~"
+                                  << (double(vision->estimated_vram_bytes()) / (1024.0 * 1024.0))
+                                  << " MiB on encode): " << mmproj_path << "\n";
+                    } else {
+                        vision = VisionEncoder::open(mmproj_path, engine->device(), vstream);
+                        vision->validate_for_model(engine->spec());
+                        std::cerr << "[ember-server] loaded vision mmproj: " << mmproj_path
+                                  << " (" << (double(vision->vram_bytes()) / (1024.0 * 1024.0))
+                                  << " MiB VRAM)\n";
+                    }
                 }
             } catch (const std::exception& e) {
                 if (!mmproj_auto) throw;

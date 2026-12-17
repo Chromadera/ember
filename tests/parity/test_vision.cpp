@@ -214,6 +214,99 @@ void run_vit_parity(const fs::path& mmproj_path, const fs::path& vit_golden_path
     std::cout << "[PASS] Real mmproj-F16.gguf ViT Encoder Parity\n";
 }
 
+// Synthetic RGB test image with smooth gradients + a checker so every patch differs.
+ember::RawImage synth_image(uint32_t w, uint32_t h, uint32_t seed) {
+    ember::RawImage img;
+    img.width = w;
+    img.height = h;
+    img.rgb.resize(size_t(w) * h * 3u);
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            uint8_t* p = img.rgb.data() + (size_t(y) * w + x) * 3u;
+            const uint32_t checker = (((x / 24u) + (y / 24u) + seed) & 1u) ? 48u : 0u;
+            p[0] = uint8_t((x * 255u) / std::max(1u, w - 1u));
+            p[1] = uint8_t((y * 255u) / std::max(1u, h - 1u));
+            p[2] = uint8_t(((x * 7u + y * 13u + seed * 29u) & 0xFFu) ^ checker);
+        }
+    }
+    return img;
+}
+
+// CPU-vs-GPU ViT parity on real mmproj weights (no Python oracle needed):
+// identical preprocessed patches through VisionEncoder::open (HIP) and
+// VisionEncoder::open_cpu (host AVX-512/AVX2/scalar) must agree to FP32 noise.
+void run_cpu_parity(const fs::path& mmproj_path) {
+    std::cout << "\n=== CPU ViT Encoder Parity (VisionEncoder::open_cpu vs HIP) ===\n";
+    auto dev = ember::rt::Device::open(0);
+    auto stream = dev->make_stream();
+    auto gpu = ember::VisionEncoder::open(mmproj_path.string(), *dev, stream);
+    const auto t_l0 = std::chrono::steady_clock::now();
+    auto cpu = ember::VisionEncoder::open_cpu(mmproj_path.string(), 0u);
+    const auto t_l1 = std::chrono::steady_clock::now();
+    std::cout << "[cpu] loaded " << mmproj_path.filename().string()
+              << " threads=" << cpu->cpu_threads() << " isa=" << cpu->cpu_isa()
+              << " host_mib=" << std::fixed << std::setprecision(1)
+              << (double(cpu->host_bytes()) / (1024.0 * 1024.0))
+              << " vram_mib=" << (double(cpu->vram_bytes()) / (1024.0 * 1024.0))
+              << " load_ms=" << std::setprecision(0)
+              << std::chrono::duration<double, std::milli>(t_l1 - t_l0).count() << "\n";
+
+    struct Case {
+        const char* name;
+        std::vector<std::pair<uint32_t, uint32_t>> sizes; // (w, h)
+    };
+    const std::vector<Case> cases = {
+        {"tiny 64x64 (min_pixels)", {{64u, 64u}}},
+        {"448x448", {{448u, 448u}}},
+        {"portrait 320x640", {{320u, 640u}}},
+        {"batch 448x448 + 256x320", {{448u, 448u}, {256u, 320u}}},
+        {"768x768", {{768u, 768u}}},
+    };
+    double worst_cos = 1.0;
+    for (const auto& c : cases) {
+        std::vector<ember::PreprocessedImage> batch;
+        uint32_t seed = 1u;
+        for (const auto& sz : c.sizes) {
+            batch.push_back(ember::preprocess_image(synth_image(sz.first, sz.second, seed++),
+                                                    gpu->spec()));
+        }
+        const auto t_g0 = std::chrono::steady_clock::now();
+        auto g = gpu->encode_batch(batch);
+        const auto t_g1 = std::chrono::steady_clock::now();
+        auto h = cpu->encode_batch(batch);
+        const auto t_h1 = std::chrono::steady_clock::now();
+        if (g.size() != h.size()) throw std::runtime_error("cpu parity: image count mismatch");
+        std::vector<float> ga, ha;
+        uint32_t tok = 0;
+        for (size_t i = 0; i < g.size(); ++i) {
+            if (g[i].n_tokens() != h[i].n_tokens() || g[i].out_dim != h[i].out_dim ||
+                g[i].embeds.size() != h[i].embeds.size()) {
+                throw std::runtime_error("cpu parity: shape mismatch on image " + std::to_string(i));
+            }
+            ga.insert(ga.end(), g[i].embeds.begin(), g[i].embeds.end());
+            ha.insert(ha.end(), h[i].embeds.begin(), h[i].embeds.end());
+            tok += g[i].n_tokens();
+        }
+        const VecStats st = compare_vec(ga.data(), ha.data(), ga.size());
+        worst_cos = std::min(worst_cos, st.cosine);
+        std::cout << "  [" << c.name << "] imgs=" << batch.size() << " merged_tok=" << tok
+                  << " cos=" << std::fixed << std::setprecision(7) << st.cosine
+                  << " max_abs=" << std::scientific << std::setprecision(3) << st.max_abs
+                  << " rmse=" << st.rmse
+                  << " gpu_ms=" << std::fixed << std::setprecision(1)
+                  << std::chrono::duration<double, std::milli>(t_g1 - t_g0).count()
+                  << " cpu_ms=" << std::chrono::duration<double, std::milli>(t_h1 - t_g1).count()
+                  << "\n";
+        if (st.cosine < 0.9999) {
+            throw std::runtime_error(std::string("CPU ViT parity cosine below 0.9999 on ") + c.name);
+        }
+    }
+    gpu.reset();
+    dev->destroy_stream(stream);
+    std::cout << "[PASS] CPU ViT Encoder Parity (worst cos=" << std::fixed
+              << std::setprecision(7) << worst_cos << ")\n";
+}
+
 struct MmScenario {
     uint32_t T = 0;
     int64_t  rope_delta = 0;
@@ -572,17 +665,45 @@ int main(int argc, char** argv) {
         fs::path mmproj_path = (mm_env && *mm_env) ? fs::path(mm_env) : fs::path();
         fs::path out_dir = fs::path(EMBER_BINARY_DIR) / "vision_parity_tmp";
         bool force_regen = false;
+        bool cpu_parity_only = false;
+        std::string decode_image;
 
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
             if (a == "--mmproj" && i + 1 < argc) mmproj_path = argv[++i];
             else if (a == "--out" && i + 1 < argc) out_dir = argv[++i];
             else if (a == "--regen") force_regen = true;
+            else if (a == "--cpu-parity") cpu_parity_only = true;        // GPU vs open_cpu only
+            else if (a == "--decode-image" && i + 1 < argc) decode_image = argv[++i]; // decoder smoke
+        }
+
+        if (!decode_image.empty()) {
+            // Image decoder smoke test (PNG/JPEG/WebP/...): print dims + a checksum.
+            const ember::RawImage img = ember::load_image_file(decode_image);
+            uint64_t sum = 0;
+            for (uint8_t b : img.rgb) sum = sum * 1099511628211ull + b;
+            std::cout << "[decode] " << decode_image << " -> " << img.width << "x" << img.height
+                      << " rgb_bytes=" << img.rgb.size() << " fnv=" << std::hex << sum << std::dec
+                      << "\n";
+            if (img.width == 0 || img.height == 0 || img.rgb.size() != size_t(img.width) * img.height * 3u) {
+                throw std::runtime_error("decoded image has inconsistent dimensions");
+            }
+            std::cout << "[PASS] image decode\n";
+            return 0;
+        }
+
+        if (cpu_parity_only) {
+            if (mmproj_path.empty() || !fs::exists(mmproj_path)) {
+                throw std::runtime_error("--cpu-parity needs --mmproj <path> or EMBER_TEST_MMPROJ");
+            }
+            run_cpu_parity(mmproj_path);
+            return 0;
         }
 
         ensure_goldens(out_dir, mmproj_path, force_regen);
         if (fs::exists(mmproj_path) && fs::exists(out_dir / "vit_golden.bin")) {
             run_vit_parity(mmproj_path, out_dir / "vit_golden.bin");
+            run_cpu_parity(mmproj_path);
         } else {
             std::cout << "[skip] mmproj not found at " << mmproj_path << "\n";
         }

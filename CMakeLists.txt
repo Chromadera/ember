@@ -98,6 +98,60 @@ if(EXISTS "${EMBER_HIP_INCLUDE_DIR}/hip/hip_runtime.h")
 endif()
 
 # ---------------------------------------------------------------------------
+# WebP vision inputs (stb_image has no WebP decoder). Prefer the system libwebp
+# (libwebp-dev); otherwise fetch the pinned upstream release tarball and build
+# only its decoder library. -DEMBER_WEBP=OFF drops WebP support entirely
+# (image/webp inputs then fail with a clear "not supported by this build" error).
+# ---------------------------------------------------------------------------
+option(EMBER_WEBP "Decode WebP vision inputs via libwebp (system lib or fetched source)" ON)
+set(EMBER_WEBP_URL
+    "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz"
+    CACHE STRING "libwebp source tarball used when no system libwebp is found")
+set(EMBER_WEBP_SHA256
+    "e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564"
+    CACHE STRING "SHA-256 of EMBER_WEBP_URL")
+set(EMBER_HAVE_WEBP OFF)
+if(EMBER_WEBP AND EMBER_ENABLE_HIP)
+    find_path(EMBER_WEBP_INCLUDE_DIR NAMES webp/decode.h)
+    find_library(EMBER_WEBP_LIBRARY NAMES webp)
+    if(EMBER_WEBP_INCLUDE_DIR AND EMBER_WEBP_LIBRARY)
+        add_library(ember_webp INTERFACE)
+        target_include_directories(ember_webp INTERFACE "${EMBER_WEBP_INCLUDE_DIR}")
+        target_link_libraries(ember_webp INTERFACE "${EMBER_WEBP_LIBRARY}")
+        set(EMBER_HAVE_WEBP ON)
+        message(STATUS "ember: WebP via system libwebp (${EMBER_WEBP_LIBRARY})")
+    else()
+        include(FetchContent)
+        set(WEBP_BUILD_ANIM_UTILS OFF CACHE BOOL "" FORCE)
+        set(WEBP_BUILD_CWEBP OFF CACHE BOOL "" FORCE)
+        set(WEBP_BUILD_DWEBP OFF CACHE BOOL "" FORCE)
+        set(WEBP_BUILD_GIF2WEBP OFF CACHE BOOL "" FORCE)
+        set(WEBP_BUILD_IMG2WEBP OFF CACHE BOOL "" FORCE)
+        set(WEBP_BUILD_VWEBP OFF CACHE BOOL "" FORCE)
+        set(WEBP_BUILD_WEBPINFO OFF CACHE BOOL "" FORCE)
+        set(WEBP_BUILD_LIBWEBPMUX OFF CACHE BOOL "" FORCE)
+        set(WEBP_BUILD_WEBPMUX OFF CACHE BOOL "" FORCE)
+        set(WEBP_BUILD_EXTRAS OFF CACHE BOOL "" FORCE)
+        set(WEBP_BUILD_WEBP_JS OFF CACHE BOOL "" FORCE)
+        set(WEBP_BUILD_FUZZTEST OFF CACHE BOOL "" FORCE)
+        set(WEBP_LINK_STATIC ON CACHE BOOL "" FORCE)
+        FetchContent_Declare(libwebp
+            URL "${EMBER_WEBP_URL}"
+            URL_HASH "SHA256=${EMBER_WEBP_SHA256}")
+        FetchContent_MakeAvailable(libwebp)
+        if(TARGET webpdecoder)
+            add_library(ember_webp INTERFACE)
+            target_include_directories(ember_webp INTERFACE "${libwebp_SOURCE_DIR}/src")
+            target_link_libraries(ember_webp INTERFACE webpdecoder)
+            set(EMBER_HAVE_WEBP ON)
+            message(STATUS "ember: WebP via fetched libwebp 1.6.0 (decoder only, static)")
+        else()
+            message(WARNING "ember: fetched libwebp did not provide target webpdecoder; WebP inputs disabled")
+        endif()
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
 # ember_core: host-only static library
 # ---------------------------------------------------------------------------
 add_library(ember_core STATIC
@@ -425,6 +479,9 @@ include(${CMAKE_SOURCE_DIR}/cmake/engine.cmake OPTIONAL)
 # ---------------------------------------------------------------------------
 message(STATUS "ember: C++20, CPU core + ember-inspect always built")
 message(STATUS "ember: HIP ${EMBER_ENABLE_HIP}" " (targets: ${EMBER_GPU_TARGETS})")
+if(EMBER_ENABLE_HIP)
+    message(STATUS "ember: WebP vision inputs ${EMBER_HAVE_WEBP}")
+endif()
 if(EMBER_ENABLE_HIP)
     message(STATUS "ember: ember_hip kernel library ON; GPU tests ${EMBER_ENABLE_HIP_TESTS} (OFF keeps ctest off the GPU)")
 endif()

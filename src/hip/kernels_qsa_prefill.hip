@@ -21,6 +21,7 @@
 #include "ember/quant.h"
 
 #include "hip_common.h"
+#include "qsa_bkey.h"
 #include "wmma_traits.h"
 
 #include <hip/hip_fp16.h>
@@ -251,8 +252,8 @@ __device__ __forceinline__ uint64_t ht_gblk(const QsaPoolView& pv, uint32_t slot
     return pv.host_shared_pool ? uint64_t(pv.span_start[slot]) + local_blk : local_blk;
 }
 
-__device__ __forceinline__ uint16_t* ht_bkey_ptr(const QsaPoolView& pv, uint32_t slot,
-                                                 uint32_t layer, uint64_t blk) {
+__device__ __forceinline__ uint8_t* ht_bkey_ptr(const QsaPoolView& pv, uint32_t slot,
+                                                uint32_t layer, uint64_t blk) {
     if (pv.host_shared_pool) {
         return pv.bkey_base +
                (uint64_t(layer) * pv.bkey_max_blocks + ht_gblk(pv, slot, blk)) * pv.bkey_stride;
@@ -964,10 +965,12 @@ __global__ void k_qsa_prefill_finalize_blocks(const float* __restrict__ idx,
     const uint64_t blk_start_pos = block_idx * block_size;
     const uint32_t page_idx = uint32_t(block_idx / pv.kv_layout.blocks_per_page);
     const uint32_t blk_in_page = uint32_t(block_idx % pv.kv_layout.blocks_per_page);
-    uint16_t* dst = pv.host_tiered
+    uint8_t* rec = pv.host_tiered
         ? ht_bkey_ptr(pv, slot, qsa_layer_idx, block_idx)
-        : reinterpret_cast<uint16_t*>(get_page_ptr(pv, slot, page_idx) +
-                                      page_bkey_off(pv.kv_layout, qsa_layer_idx, blk_in_page));
+        : (get_page_ptr(pv, slot, page_idx) +
+           page_bkey_off(pv.kv_layout, qsa_layer_idx, blk_in_page));
+    __shared__ float fin[128];
+    __shared__ float s_red[128];
 
     const uint32_t half_r = rope_dims >> 1;
     if (tid < half_r) {
@@ -996,11 +999,15 @@ __global__ void k_qsa_prefill_finalize_blocks(const float* __restrict__ idx,
         sincos(angle, &s_d, &c_d);
         const float c_f = float(c_d);
         const float s_f = float(s_d);
-        dst[tid] = f32_to_bf16_bits(x1 * c_f - x2 * s_f);
-        dst[tid + half_r] = f32_to_bf16_bits(x2 * c_f + x1 * s_f);
+        fin[tid] = x1 * c_f - x2 * s_f;
+        fin[tid + half_r] = x2 * c_f + x1 * s_f;
     } else if (tid >= rope_dims && tid < idx_dim) {
-        dst[tid] = f32_to_bf16_bits(kn);
+        fin[tid] = kn;
     }
+    __syncthreads();
+    bkey::store_record(rec, (tid < idx_dim) ? fin[tid] : 0.0f, tid, idx_dim,
+                       pv.kv_layout.bkey_int8, s_red,
+                       [](float x) { return f32_to_bf16_bits(x); });
 }
 
 // ---------------------------------------------------------------------------
@@ -1447,6 +1454,14 @@ __global__ __launch_bounds__(256, 2) void k_qsa_prefill_dense_wmma(
     }
 }
 
+// Block-key record pointer (bf16 or int8+scale) for block `b` of (slot, layer).
+__device__ __forceinline__ const uint8_t* bkey_rec_ptr(const QsaPoolView& pv, uint32_t slot,
+                                                       uint32_t qsa_layer_idx, uint32_t b) {
+    if (pv.host_tiered) return ht_bkey_ptr(pv, slot, qsa_layer_idx, b);
+    const uint32_t bpp = pv.kv_layout.blocks_per_page;
+    return get_page_ptr(pv, slot, b / bpp) + page_bkey_off(pv.kv_layout, qsa_layer_idx, b % bpp);
+}
+
 // ---------------------------------------------------------------------------
 // Kernel 6a: BF16-WMMA Indexer Block Score GEMM (for idx_heads == 4, idx_dim == 128)
 //   32 queries (= 128 M-rows) x 64 blocks (4 N-tiles of 16) per WG:
@@ -1473,27 +1488,31 @@ __global__ __launch_bounds__(256, 2) void k_qsa_prefill_score_wmma(
     __shared__ alignas(16) __bf16 s_k[64 * 32];  // 4 KiB
 
     const uint32_t bpp = pv.kv_layout.blocks_per_page;
-    const uint32_t bkey_stride_u16 = uint32_t((pv.kv_layout.bkey_layer_bytes / bpp) >> 1);
+    const uint32_t rec_bytes = pv.kv_layout.bkey_rec_bytes; // bf16 records here (int8 -> _i8 kernel)
     const uint32_t kr = tid >> 2;        // 0..63 (block within tile)
-    const uint32_t kc8 = tid & 3u;       // 0..3  (8-bf16 chunk within BK=32)
+    const uint32_t kc8 = tid & 3u;       // 0..3  (8-key chunk within BK=32)
     const uint32_t kb_idx = b0 + kr;
-    const uint16_t* kb_row_ptr = nullptr;
+    // Byte pointer to this block's key record (bf16 keys, or int8 codes + fp32 scale).
+    const uint8_t* kb_row_ptr = nullptr;
     if (kb_idx < max_nc) {
         if (pv.host_tiered) {
             kb_row_ptr = ht_bkey_ptr(pv, slot, qsa_layer_idx, kb_idx);
         } else if (bpp == 64u) {
             const uint8_t* pg = get_page_ptr(pv, slot, b0 >> 6);
-            const uint16_t* pg_bk =
-                reinterpret_cast<const uint16_t*>(pg + page_bkey_off(pv.kv_layout, qsa_layer_idx, 0u));
-            kb_row_ptr = pg_bk + size_t(kr) * bkey_stride_u16;
+            kb_row_ptr = pg + page_bkey_off(pv.kv_layout, qsa_layer_idx, 0u) +
+                         size_t(kr) * rec_bytes;
         } else {
             const uint32_t p_idx = kb_idx / bpp;
             const uint32_t b_in_p = kb_idx % bpp;
-            kb_row_ptr = reinterpret_cast<const uint16_t*>(
-                get_page_ptr(pv, slot, p_idx) +
-                page_bkey_off(pv.kv_layout, qsa_layer_idx, b_in_p));
+            kb_row_ptr = get_page_ptr(pv, slot, p_idx) +
+                         page_bkey_off(pv.kv_layout, qsa_layer_idx, b_in_p);
         }
     }
+    // 8 consecutive bf16 keys [k0 + kc8*8, +8) of this block.
+    auto load_k8 = [&](uint32_t k0) -> uint4 {
+        if (kb_row_ptr == nullptr) return make_uint4(0u, 0u, 0u, 0u);
+        return *reinterpret_cast<const uint4*>(kb_row_ptr + (k0 + kc8 * 8u) * 2u);
+    };
 
     const uint32_t qr0 = (tid >> 2) * 2u; // 0..126 (2 rows per thread)
     const uint32_t qc8 = tid & 3u;
@@ -1520,9 +1539,7 @@ __global__ __launch_bounds__(256, 2) void k_qsa_prefill_score_wmma(
             pq1 = *reinterpret_cast<const uint4*>(qp);
         }
     }
-    uint4 pk = (kb_row_ptr != nullptr)
-                   ? *reinterpret_cast<const uint4*>(kb_row_ptr + kc8 * 8u)
-                   : make_uint4(0u, 0u, 0u, 0u);
+    uint4 pk = load_k8(0u);
 
 #pragma unroll
     for (uint32_t k0 = 0; k0 < 128u; k0 += 32u) {
@@ -1551,9 +1568,7 @@ __global__ __launch_bounds__(256, 2) void k_qsa_prefill_score_wmma(
                     q_idx_bf16 + (size_t(q0 + (r1 >> 2)) * 4u + h) * 128u + kn + qc8 * 8u;
                 nq1 = *reinterpret_cast<const uint4*>(qp);
             }
-            const uint4 nk = (kb_row_ptr != nullptr)
-                                 ? *reinterpret_cast<const uint4*>(kb_row_ptr + kn + kc8 * 8u)
-                                 : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 nk = load_k8(kn);
             pq0 = nq0;
             pq1 = nq1;
             pk = nk;
@@ -1641,6 +1656,192 @@ __global__ __launch_bounds__(256, 2) void k_qsa_prefill_score_wmma(
 }
 
 // ---------------------------------------------------------------------------
+// Kernel 6a-i8: INT8-WMMA indexer block score GEMM for int8 block-key records
+// (KvLayout::bkey_int8; idx_heads == 4, idx_dim == 128). Same 32-query x 64-block
+// tiling as the BF16 kernel above. The query tile is quantised per head to int8
+// exactly like the decode path (qsa_bkey.h quant_head_i8), the dots are exact
+// int32 (wmma_i32_16x16x16_iu8) and the fp32 combine is the shared
+// bkey::combine_score, so prefill and decode produce bit-identical scores
+// (hence identical top-k selections) from identical keys/queries.
+// LDS: 6 KiB (128 x 32 B query tile + 64 x 32 B key tile per BK=32 chunk).
+// ---------------------------------------------------------------------------
+// Grid: (q_len), Block: 32 (one 8-lane group per head).
+// q_i8: [q_len][4][128] int8 codes; q_scale: [q_len][4] (absmax / 127) / sqrt(d).
+__global__ void __launch_bounds__(32) k_qsa_prefill_quant_idx_q_i8(
+    const uint16_t* __restrict__ q_idx_bf16, uint32_t q_len, uint32_t idx_dim,
+    uint8_t* __restrict__ q_i8, float* __restrict__ q_scale) {
+    const uint32_t q = blockIdx.x;
+    if (q >= q_len) return;
+    const uint32_t lane = threadIdx.x;
+    const uint32_t h = lane >> 3;
+    const uint32_t j = lane & 7u;
+    const float inv_sqrt_d = rsqrtf(float(idx_dim)); // same expression as the decode kernels
+    uint32_t words[4];
+    float qs;
+    bkey::quant_head_i8(q_idx_bf16 + (size_t(q) * 4u + h) * 128u, j, inv_sqrt_d, words, qs);
+    uint4 w4;
+    w4.x = words[0];
+    w4.y = words[1];
+    w4.z = words[2];
+    w4.w = words[3];
+    *reinterpret_cast<uint4*>(q_i8 + (size_t(q) * 4u + h) * 128u + j * 16u) = w4;
+    if (j == 0u) q_scale[size_t(q) * 4u + h] = qs;
+}
+
+// Grid: (ceil(max_nc / 64), ceil(q_len / 32)), Block: 256 (8 waves)
+__global__ __launch_bounds__(256, 2) void k_qsa_prefill_score_wmma_i8(
+    const uint8_t* __restrict__ q_i8, const float* __restrict__ q_scale, QsaPoolView pv,
+    uint32_t slot, uint64_t pos_start, uint32_t t_tile_start, uint32_t q_len, uint32_t max_nc,
+    uint32_t score_stride, uint32_t qsa_layer_idx, float* __restrict__ scores) {
+    const uint32_t b0 = blockIdx.x * 64u;
+    const uint32_t q0 = blockIdx.y * 32u;
+    if (b0 >= max_nc || q0 >= q_len) return;
+
+    const uint32_t tid = threadIdx.x; // 0..255
+    const uint32_t wave = tid >> 5;   // 0..7
+    const uint32_t lane = tid & 31u;  // 0..31
+    const uint32_t mw = wave >> 1;    // 0..3 (2 M-tiles = 8 queries = 32 rows each)
+    const uint32_t nw = wave & 1u;    // 0..1 (2 N-tiles = 32 blocks each)
+
+    __shared__ alignas(16) int32_t s_q8[128][8]; // 4 KiB: 128 rows x 32 int8 (BK = 32)
+    __shared__ alignas(16) int32_t s_k8[64][8];  // 2 KiB: 64 blocks x 32 int8
+
+    const uint32_t scale_off = kv_bkey_scale_off(pv.kv_layout.idx_dim);
+
+    // K tile: thread -> (block row kr, 8-byte chunk kc) of the BK=32 slice.
+    const uint32_t kr = tid >> 2;  // 0..63
+    const uint32_t kc = tid & 3u;  // 0..3
+    const uint32_t kb_idx = b0 + kr;
+    const uint8_t* kb_row_ptr =
+        (kb_idx < max_nc) ? bkey_rec_ptr(pv, slot, qsa_layer_idx, kb_idx) : nullptr;
+    // Q tile: thread -> (row qr = query*4 + head, 16-byte half qh) of the BK=32 slice.
+    const uint32_t qr = tid >> 1;  // 0..127
+    const uint32_t qh = tid & 1u;  // 0..1
+    const uint32_t q_tok = q0 + (qr >> 2);
+    const uint8_t* q_row_ptr =
+        (q_tok < q_len) ? (q_i8 + (size_t(q_tok) * 4u + (qr & 3u)) * 128u) : nullptr;
+
+    auto load_q = [&](uint32_t k0) -> uint4 {
+        if (q_row_ptr == nullptr) return make_uint4(0u, 0u, 0u, 0u);
+        return *reinterpret_cast<const uint4*>(q_row_ptr + k0 + qh * 16u);
+    };
+    auto load_k = [&](uint32_t k0) -> uint2 {
+        if (kb_row_ptr == nullptr) return make_uint2(0u, 0u);
+        return *reinterpret_cast<const uint2*>(kb_row_ptr + k0 + kc * 8u);
+    };
+
+    wmma::int32x8 acc00 = {}, acc01 = {}, acc10 = {}, acc11 = {};
+    uint4 pq = load_q(0u);
+    uint2 pk = load_k(0u);
+
+#pragma unroll
+    for (uint32_t k0 = 0; k0 < 128u; k0 += 32u) {
+        // Publish the prefetched slices into the XOR-swizzled iu8 LDS tiles.
+        {
+            const uint32_t c0 = wmma::swiz_iu8_col(qr, 2u * qh);
+            const uint32_t c1 = wmma::swiz_iu8_col(qr, 2u * qh + 1u);
+            s_q8[qr][c0] = int32_t(pq.x);
+            s_q8[qr][c0 + 1u] = int32_t(pq.y);
+            s_q8[qr][c1] = int32_t(pq.z);
+            s_q8[qr][c1 + 1u] = int32_t(pq.w);
+            const uint32_t ck = wmma::swiz_iu8_col(kr, kc);
+            s_k8[kr][ck] = int32_t(pk.x);
+            s_k8[kr][ck + 1u] = int32_t(pk.y);
+        }
+        __syncthreads();
+
+        // Issue the next k-slice loads so they overlap the WMMA math below.
+        const uint32_t kn = k0 + 32u;
+        if (kn < 128u) {
+            pq = load_q(kn);
+            pk = load_k(kn);
+        }
+
+        const uint32_t mq0 = (mw * 2u + 0u) * 16u + (lane & 15u);
+        const uint32_t mq1 = mq0 + 16u;
+        const uint32_t nb0 = (nw * 2u + 0u) * 16u + (lane & 15u);
+        const uint32_t nb1 = nb0 + 16u;
+#pragma unroll
+        for (uint32_t sub16 = 0; sub16 < 2u; ++sub16) {
+            wmma::iu8_frag fa0, fa1, fb0, fb1;
+            wmma::load_iu8_frag_swiz(fa0, s_q8, mq0, sub16, lane);
+            wmma::load_iu8_frag_swiz(fa1, s_q8, mq1, sub16, lane);
+            wmma::load_iu8_frag_swiz(fb0, s_k8, nb0, sub16, lane);
+            wmma::load_iu8_frag_swiz(fb1, s_k8, nb1, sub16, lane);
+            acc00 = wmma::mma_iu8<true, true>(fa0, fb0, acc00);
+            acc01 = wmma::mma_iu8<true, true>(fa0, fb1, acc01);
+            acc10 = wmma::mma_iu8<true, true>(fa1, fb0, acc10);
+            acc11 = wmma::mma_iu8<true, true>(fa1, fb1, acc11);
+        }
+        __syncthreads();
+    }
+
+    // Epilogue: per-head scale * relu(exact dot), fixed-order combine, * block scale.
+    const uint32_t b_col0 = b0 + (nw * 2u + 0u) * 16u + wmma::acc_col(lane);
+    const uint32_t b_col1 = b_col0 + 16u;
+    const uint32_t q_base0 = q0 + (mw * 2u + 0u) * 4u;
+    const uint32_t q_base1 = q_base0 + 4u;
+
+    auto k_scale_of = [&](uint32_t b) -> float {
+        if (b >= max_nc) return 0.0f;
+        return *reinterpret_cast<const float*>(bkey_rec_ptr(pv, slot, qsa_layer_idx, b) +
+                                               scale_off);
+    };
+
+    auto emit_tile = [&](const wmma::int32x8& a, uint32_t qb, uint32_t b) {
+        const float sk = k_scale_of(b);
+#if defined(__GFX12__)
+        // Lane half hw holds 8 consecutive rows: query qb + 2hw (a[0..3] = heads 0..3)
+        // and query qb + 2hw + 1 (a[4..7]).
+        const uint32_t hw = lane >> 4;
+#pragma unroll
+        for (uint32_t qq = 0; qq < 2u; ++qq) {
+            const uint32_t q_idx = qb + hw * 2u + qq;
+            if (q_idx < q_len) {
+                const uint32_t nc = uint32_t((pos_start + t_tile_start + q_idx + 1ull) / 4u);
+                if (b < nc) {
+                    const float* qs = q_scale + size_t(q_idx) * 4u;
+                    const float v0 = bkey::head_term(qs[0], a[4u * qq + 0u]);
+                    const float v1 = bkey::head_term(qs[1], a[4u * qq + 1u]);
+                    const float v2 = bkey::head_term(qs[2], a[4u * qq + 2u]);
+                    const float v3 = bkey::head_term(qs[3], a[4u * qq + 3u]);
+                    scores[size_t(q_idx) * score_stride + b] =
+                        bkey::combine_score(v0, v1, v2, v3, sk);
+                }
+            }
+        }
+#else
+        // gfx11 wave32: VGPR i of lane l holds row 2i + (l >> 4). For query qi (rows
+        // 4qi .. 4qi+3): lanes < 16 hold heads 0 and 2 in a[2qi], a[2qi+1]; lanes >= 16
+        // hold heads 1 and 3. Exchange through the partner lane (l ^ 16).
+        const bool is_lo = (lane < 16u);
+#pragma unroll
+        for (uint32_t qi = 0; qi < 4u; ++qi) {
+            const uint32_t q_idx = qb + qi;
+            const uint32_t q_safe = (q_idx < q_len) ? q_idx : (q_len - 1u);
+            const float* qs = q_scale + size_t(q_safe) * 4u;
+            const float va = bkey::head_term(qs[is_lo ? 0u : 1u], a[2u * qi + 0u]);
+            const float vb = bkey::head_term(qs[is_lo ? 2u : 3u], a[2u * qi + 1u]);
+            const float pa = __shfl_xor(va, 16, 32); // lo receives head 1
+            const float pb = __shfl_xor(vb, 16, 32); // lo receives head 3
+            if (is_lo && q_idx < q_len) {
+                const uint32_t nc = uint32_t((pos_start + t_tile_start + q_idx + 1ull) / 4u);
+                if (b < nc) {
+                    scores[size_t(q_idx) * score_stride + b] =
+                        bkey::combine_score(va, pa, vb, pb, sk);
+                }
+            }
+        }
+#endif
+    };
+
+    emit_tile(acc00, q_base0, b_col0);
+    emit_tile(acc01, q_base0, b_col1);
+    emit_tile(acc10, q_base1, b_col0);
+    emit_tile(acc11, q_base1, b_col1);
+}
+
+// ---------------------------------------------------------------------------
 // Kernel 6b: Generic fallback indexer score kernel for non-(4, 128) configs
 // Grid: (ceil(max_nc / 8), q_len), Block: 256 (8 waves = 8 blocks/WG)
 // ---------------------------------------------------------------------------
@@ -1663,10 +1864,14 @@ __global__ void k_qsa_prefill_score_generic(const uint16_t* __restrict__ q_idx_b
 
     const uint32_t p_idx = b / pv.kv_layout.blocks_per_page;
     const uint32_t b_in_p = b % pv.kv_layout.blocks_per_page;
-    const uint16_t* kb = pv.host_tiered
+    const uint8_t* rec = pv.host_tiered
         ? ht_bkey_ptr(pv, slot, qsa_layer_idx, b)
-        : reinterpret_cast<const uint16_t*>(get_page_ptr(pv, slot, p_idx) +
-                                           page_bkey_off(pv.kv_layout, qsa_layer_idx, b_in_p));
+        : (get_page_ptr(pv, slot, p_idx) +
+           page_bkey_off(pv.kv_layout, qsa_layer_idx, b_in_p));
+    const bool k_int8 = pv.kv_layout.bkey_int8;
+    const uint16_t* kb = reinterpret_cast<const uint16_t*>(rec);
+    const float k_scale =
+        k_int8 ? *reinterpret_cast<const float*>(rec + kv_bkey_scale_off(idx_dim)) : 1.0f;
 
     const float inv_sqrt_d = rsqrtf(float(idx_dim));
     float total_relu = 0.0f;
@@ -1674,9 +1879,10 @@ __global__ void k_qsa_prefill_score_generic(const uint16_t* __restrict__ q_idx_b
         const uint16_t* qh = q_idx_bf16 + (size_t(ql) * idx_heads + h) * idx_dim;
         float dot = 0.0f;
         for (uint32_t d = lane; d < idx_dim; d += 32u) {
-            dot += embdev::bf16_to_f32(qh[d]) * embdev::bf16_to_f32(kb[d]);
+            const float kv = k_int8 ? float(int8_t(rec[d])) : embdev::bf16_to_f32(kb[d]);
+            dot += embdev::bf16_to_f32(qh[d]) * kv;
         }
-        dot = wave_sum(dot);
+        dot = wave_sum(dot) * k_scale;
         total_relu += fmaxf(dot, 0.0f);
     }
     if (lane == 0u) {
@@ -2487,6 +2693,8 @@ uint32_t choose_score_q_tile(uint32_t max_T, uint64_t stride_blocks) {
 struct QsaPrefillLayout {
     size_t q_normed_off = 0;
     size_t q_idx_off = 0;
+    size_t q_i8_off = 0;     // int8 block keys: quantised query tile [q_cap][4][128] int8
+    size_t q_scale_off = 0;  // int8 block keys: per-(query, head) scales [q_cap][4] fp32
     size_t sel_blk_off = 0;
     size_t tile_scores_off = 0;
     size_t tile_nc_off = 0;
@@ -2511,6 +2719,10 @@ QsaPrefillLayout make_layout(const QsaConfig& cfg, uint32_t max_T, uint64_t max_
     off = align256(off + size_t(max_T) * cfg.nh * cfg.head_dim * sizeof(uint16_t));
     L.q_idx_off = off;
     off = align256(off + size_t(q_cap) * cfg.idx_heads * cfg.idx_dim * sizeof(uint16_t));
+    L.q_i8_off = off;
+    off = align256(off + size_t(q_cap) * cfg.idx_heads * cfg.idx_dim);
+    L.q_scale_off = off;
+    off = align256(off + size_t(q_cap) * cfg.idx_heads * sizeof(float));
     L.sel_blk_off = off;
     off = align256(off + size_t(max_T) * cfg.block_budget * sizeof(int32_t));
     L.tile_scores_off = off;
@@ -3007,6 +3219,8 @@ void qsa_prefill(rt::Device& d, rt::StreamHandle s, const QsaConfig& cfg, const 
     auto* ws = static_cast<uint8_t*>(workspace);
     auto* q_normed = reinterpret_cast<uint16_t*>(ws + L.q_normed_off);
     auto* q_idx_tile = reinterpret_cast<uint16_t*>(ws + L.q_idx_off);
+    auto* q_i8_tile = ws + L.q_i8_off;
+    auto* q_scale_tile = reinterpret_cast<float*>(ws + L.q_scale_off);
     auto* all_sel_blocks = reinterpret_cast<int32_t*>(ws + L.sel_blk_off);
     auto* tile_scores = reinterpret_cast<float*>(ws + L.tile_scores_off);
     auto* tile_nc = reinterpret_cast<uint32_t*>(ws + L.tile_nc_off);
@@ -3154,7 +3368,18 @@ void qsa_prefill(rt::Device& d, rt::StreamHandle s, const QsaConfig& cfg, const 
             // Compute block scores for this tile (16-byte aligned row stride for radix vec4).
             const uint32_t score_stride = (max_nc + 3u) & ~3u;
             sub.time(st, sub.ms_score, [&]() {
-                if (use_wmma_score) {
+                if (use_wmma_score && pool.kv_layout.bkey_int8) {
+                    // int8 records: quantise the query tile like the decode path, then
+                    // exact-int32 WMMA (bit-identical scores to decode's sdot4 kernel).
+                    EMBER_QSAP_LAUNCH(k_qsa_prefill_quant_idx_q_i8, dim3(q_len), dim3(32u), 0, st,
+                                      q_idx_tile, q_len, cfg.idx_dim, q_i8_tile, q_scale_tile);
+                    const uint32_t bx = (max_nc + 63u) / 64u;
+                    const uint32_t by = (q_len + 31u) / 32u;
+                    EMBER_QSAP_LAUNCH(k_qsa_prefill_score_wmma_i8, dim3(bx, by), dim3(kBlock), 0,
+                                      st, q_i8_tile, q_scale_tile, pool, slot, pos_start,
+                                      t_tile_start, q_len, max_nc, score_stride,
+                                      cfg.qsa_layer_idx, tile_scores);
+                } else if (use_wmma_score) {
                     const uint32_t bx = (max_nc + 63u) / 64u;
                     const uint32_t by = (q_len + 31u) / 32u;
                     EMBER_QSAP_LAUNCH(k_qsa_prefill_score_wmma, dim3(bx, by), dim3(kBlock), 0, st,
