@@ -852,10 +852,18 @@ struct ServerContext {
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
 };
 
+// Prefill throughput over the tokens the GPU actually evaluated. prefill_ms
+// excludes the prefix-cache restore, so dividing the *whole* prompt by it
+// reports absurd rates (1e6 tok/s) on a cache hit that only prefills a tail.
+static double prompt_tps_of(const InferSummary& s) {
+    const uint64_t evaluated = s.prompt_tokens > s.cached_tokens ? s.prompt_tokens - s.cached_tokens : 0;
+    return s.prefill_ms > 0.0 ? double(evaluated) * 1000.0 / s.prefill_ms : 0.0;
+}
+
 static json::Object timings_json(const ServerContext& ctx, const InferSummary& s, const SpeculativeStats& spec0) {
     const double ttft_ms = s.restore_ms + s.prefill_ms;
     const double decode_tps = s.decode_ms > 0.0 ? double(s.generated_tokens) * 1000.0 / s.decode_ms : 0.0;
-    const double prompt_tps = s.prefill_ms > 0.0 ? double(s.prompt_tokens) * 1000.0 / s.prefill_ms : 0.0;
+    const double prompt_tps = prompt_tps_of(s);
     json::Object t{
         {"restore_ms", s.restore_ms},
         {"prefill_ms", s.prefill_ms},
@@ -906,7 +914,7 @@ static void record_activity(const ServerContext& ctx, const InferSummary& s, boo
     a.completion_tokens = s.generated_tokens;
     a.prompt_ms = s.prefill_ms;
     a.decode_ms = s.decode_ms;
-    a.prompt_tps = s.prefill_ms > 0.0 ? double(s.prompt_tokens) * 1000.0 / s.prefill_ms : 0.0;
+    a.prompt_tps = prompt_tps_of(s);
     a.decode_tps = s.decode_ms > 0.0 ? double(s.generated_tokens) * 1000.0 / s.decode_ms : 0.0;
     a.finish_reason = s.finish_reason;
     tel::record(a);
