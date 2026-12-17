@@ -3,6 +3,11 @@
 All notable changes to Ember are recorded here. The project follows a pre-1.0 policy:
 minor versions may change CLI flags or the API surface, and each release documents them.
 
+## Unreleased
+
+### Added
+- **WebP vision inputs:** `image/webp` (lossy, lossless, alpha) now decodes in `ember-server` (`image_url` data URIs / `file://`) and `ember-cli --image`. libwebp is taken from the system (`libwebp-dev`) or fetched as a pinned source tarball at configure time (`EMBER_WEBP`, decoder only); `-DEMBER_WEBP=OFF` builds without it.
+
 ## 0.2.0-beta.1 — 2026-12-15
 
 Major architectural, performance, and hardening update (46+ commits past `0.1.0-beta.1`).

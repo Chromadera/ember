@@ -34,7 +34,7 @@ void print_usage(const char* argv0) {
               << "  --prompt, -p <text>       UTF-8 prompt text\n"
               << "  --prompt-file <path>      Read UTF-8 prompt text from file (for >32K prompts)\n"
               << "  --mmproj <path.gguf>      Multimodal vision projector GGUF\n"
-              << "  --image <path>            Image file (PNG/JPEG/BMP; repeatable, requires --mmproj)\n"
+              << "  --image <path>            Image file (PNG/JPEG/BMP/WebP; repeatable, requires --mmproj)\n"
               << "  --tokens <id,id,...>      Explicit prompt token IDs\n"
               << "  --max-tokens <n>          Tokens to generate (default: 32)\n"
               << "  --kv-type <bf16|q8|nvfp4> KV cache format (default: bf16)\n"

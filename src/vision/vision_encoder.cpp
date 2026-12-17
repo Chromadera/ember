@@ -38,6 +38,9 @@
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
+#if defined(EMBER_HAVE_WEBP) && EMBER_HAVE_WEBP
+#include <webp/decode.h>
+#endif
 
 namespace ember {
 
@@ -434,9 +437,59 @@ void check_image_header(int w, int h, uint64_t max_pixels) {
     }
 }
 
+// RIFF....WEBP container signature (stb_image has no WebP decoder).
+bool is_webp_signature(const uint8_t* p, size_t n) {
+    return n >= 12u && std::memcmp(p, "RIFF", 4) == 0 && std::memcmp(p + 8, "WEBP", 4) == 0;
+}
+
+RawImage decode_webp_memory(const uint8_t* bytes, size_t len, uint64_t max_pixels) {
+#if defined(EMBER_HAVE_WEBP) && EMBER_HAVE_WEBP
+    int w = 0, h = 0;
+    if (!WebPGetInfo(bytes, len, &w, &h)) {
+        throw std::runtime_error("failed to parse WebP header");
+    }
+    check_image_header(w, h, max_pixels);
+    uint8_t* rgb = WebPDecodeRGB(bytes, len, &w, &h);
+    if (!rgb) {
+        throw std::runtime_error("failed to decode WebP image (corrupt data, or an animated "
+                                 "WebP which is not supported)");
+    }
+    RawImage out;
+    out.width = uint32_t(w);
+    out.height = uint32_t(h);
+    out.rgb.assign(rgb, rgb + size_t(w) * size_t(h) * 3u);
+    WebPFree(rgb);
+    return out;
+#else
+    (void)bytes;
+    (void)len;
+    (void)max_pixels;
+    throw std::runtime_error("WebP images are not supported by this build of ember "
+                             "(rebuild with libwebp available / -DEMBER_WEBP=ON)");
+#endif
+}
+
 }  // namespace
 
 RawImage load_image_file(const std::string& path, uint64_t max_pixels) {
+    {
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs) throw std::runtime_error("load_image_file: cannot open image file");
+        uint8_t sig[12] = {};
+        ifs.read(reinterpret_cast<char*>(sig), std::streamsize(sizeof(sig)));
+        if (ifs.gcount() == std::streamsize(sizeof(sig)) && is_webp_signature(sig, sizeof(sig))) {
+            ifs.seekg(0, std::ios::end);
+            const std::streamoff sz = ifs.tellg();
+            if (sz <= 0 || uint64_t(sz) > kMaxEncodedImageBytes) {
+                throw std::runtime_error("load_image_file: WebP file is empty or oversized");
+            }
+            std::vector<uint8_t> buf(static_cast<size_t>(sz));
+            ifs.seekg(0, std::ios::beg);
+            ifs.read(reinterpret_cast<char*>(buf.data()), sz);
+            if (!ifs) throw std::runtime_error("load_image_file: short read on WebP file");
+            return decode_webp_memory(buf.data(), buf.size(), max_pixels);
+        }
+    }
     int w = 0, h = 0, comp = 0;
     if (!stbi_info(path.c_str(), &w, &h, &comp))
         throw std::runtime_error(std::string("load_image_file: failed to identify image: ") + (stbi_failure_reason() ? stbi_failure_reason() : "unknown"));
@@ -456,6 +509,7 @@ RawImage load_image_memory(const uint8_t* bytes, size_t len, uint64_t max_pixels
     if (!bytes || len == 0u || len > kMaxEncodedImageBytes || len > size_t(INT32_MAX)) {
         throw std::runtime_error("load_image_memory: empty or oversized image buffer");
     }
+    if (is_webp_signature(bytes, len)) return decode_webp_memory(bytes, len, max_pixels);
     int w = 0, h = 0, comp = 0;
     if (!stbi_info_from_memory(bytes, int(len), &w, &h, &comp))
         throw std::runtime_error(std::string("load_image_memory: failed to identify image: ") + (stbi_failure_reason() ? stbi_failure_reason() : "unknown"));

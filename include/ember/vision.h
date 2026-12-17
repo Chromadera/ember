@@ -43,7 +43,8 @@ struct RawImage {
     std::vector<uint8_t> rgb; // size == width * height * 3
 };
 
-// Load/decode PNG/JPEG/BMP/TGA/PNM into RGB24. Headers over `max_pixels`
+// Load/decode PNG/JPEG/BMP/TGA/PNM/GIF (stb_image) or WebP (libwebp, when the
+// build has it — see EMBER_WEBP) into RGB24. Headers over `max_pixels`
 // (0 = built-in default) are rejected before the decode allocation.
 RawImage load_image_file(const std::string& path, uint64_t max_pixels = 0);
 RawImage load_image_memory(const uint8_t* data, size_t len, uint64_t max_pixels = 0);

@@ -572,12 +572,29 @@ int main(int argc, char** argv) {
         fs::path mmproj_path = (mm_env && *mm_env) ? fs::path(mm_env) : fs::path();
         fs::path out_dir = fs::path(EMBER_BINARY_DIR) / "vision_parity_tmp";
         bool force_regen = false;
+        std::string decode_image;
 
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
             if (a == "--mmproj" && i + 1 < argc) mmproj_path = argv[++i];
             else if (a == "--out" && i + 1 < argc) out_dir = argv[++i];
             else if (a == "--regen") force_regen = true;
+            else if (a == "--decode-image" && i + 1 < argc) decode_image = argv[++i]; // decoder smoke
+        }
+
+        if (!decode_image.empty()) {
+            // Image decoder smoke test (PNG/JPEG/WebP/...): print dims + a checksum.
+            const ember::RawImage img = ember::load_image_file(decode_image);
+            uint64_t sum = 0;
+            for (uint8_t b : img.rgb) sum = sum * 1099511628211ull + b;
+            std::cout << "[decode] " << decode_image << " -> " << img.width << "x" << img.height
+                      << " rgb_bytes=" << img.rgb.size() << " fnv=" << std::hex << sum << std::dec
+                      << "\n";
+            if (img.width == 0 || img.height == 0 || img.rgb.size() != size_t(img.width) * img.height * 3u) {
+                throw std::runtime_error("decoded image has inconsistent dimensions");
+            }
+            std::cout << "[PASS] image decode\n";
+            return 0;
         }
 
         ensure_goldens(out_dir, mmproj_path, force_regen);
