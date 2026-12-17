@@ -2538,6 +2538,36 @@ struct Engine::Impl {
         for (uint32_t il = 0; il < spec.n_layers; ++il) {
             weights.layers[il].moe_slots_dev = hybrid.expert_cache.moe_slots_dev(il);
         }
+        {
+            // Load-time placement summary: how many routed experts sit in VRAM and how
+            // many (and how much RAM) were left to the host cold store.
+            const auto& ep = hybrid.expert_cache.plan();
+            const double gib = double(1ull << 30);
+            const uint64_t res_bytes = (ep.all_experts_bytes > ep.cold_experts_bytes)
+                                           ? (ep.all_experts_bytes - ep.cold_experts_bytes)
+                                           : 0ull;
+            const double res_pct = ep.total_experts > 0u
+                ? (100.0 * double(ep.resident_experts) / double(ep.total_experts))
+                : 0.0;
+            if (ep.all_resident) {
+                std::fprintf(stderr,
+                             "[ember] experts: %u/%u resident in VRAM (100%%, %.2f GiB), "
+                             "0 in host RAM | %u layers x %u experts\n",
+                             ep.resident_experts, ep.total_experts, double(res_bytes) / gib,
+                             spec.n_layers, spec.n_experts);
+            } else {
+                const uint64_t host_bytes = ep.cold_store_anon && ep.cold_host_store_bytes > 0ull
+                                                ? ep.cold_host_store_bytes
+                                                : ep.cold_experts_bytes;
+                std::fprintf(stderr,
+                             "[ember] experts: %u/%u resident in VRAM (%.1f%%, %.2f GiB), "
+                             "%u left in host RAM (%.2f GiB, %s) | %u layers x %u experts\n",
+                             ep.resident_experts, ep.total_experts, res_pct,
+                             double(res_bytes) / gib, ep.cold_experts, double(host_bytes) / gib,
+                             ep.cold_store_anon ? "anonymous store" : "file-backed mmap",
+                             spec.n_layers, spec.n_experts);
+            }
+        }
         pf.elastic_enabled = elastic_prefill_cfg && hybrid.expert_cache.is_hybrid();
         {
             const uint64_t tracked_total = dev->tracker().live_bytes();

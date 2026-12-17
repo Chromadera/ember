@@ -7,6 +7,7 @@ minor versions may change CLI flags or the API surface, and each release documen
 
 ### Added
 - **WebP vision inputs:** `image/webp` (lossy, lossless, alpha) now decodes in `ember-server` (`image_url` data URIs / `file://`) and `ember-cli --image`. libwebp is taken from the system (`libwebp-dev`) or fetched as a pinned source tarball at configure time (`EMBER_WEBP`, decoder only); `-DEMBER_WEBP=OFF` builds without it.
+- **Expert placement summary on load:** `Engine::open` now prints `[ember] experts: <resident>/<total> resident in VRAM (<pct>, <GiB>), <cold> left in host RAM (<GiB>, anonymous store|file-backed mmap) | <layers> x <experts>` right after the expert cache is built.
 
 ## 0.2.0-beta.1 — 2026-12-15
 
