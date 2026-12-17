@@ -7,6 +7,7 @@
 #include "ember/kernels_vision.h"
 #include "ember/mini_json.h"
 #include "ember/quant.h"
+#include "vision_cpu.h"
 
 #include <algorithm>
 #include <cmath>
@@ -647,6 +648,10 @@ struct VisionEncoder::Impl {
     VisionVramLender lender{};
     std::mutex       encode_mu;
 
+    // CPU-only backend (open_cpu): dev/stream stay null and encode_batch() never
+    // touches the GPU; weights live in host RAM inside the CpuVit.
+    std::unique_ptr<vision_cpu::CpuVit> cpu;
+
     VisionSpec       spec;
     uint32_t         inter_pad = 0; // align_up(intermediate_size, 32 or 16)
     uint64_t         total_vram = 0;
@@ -1067,6 +1072,7 @@ struct VisionEncoder::Impl {
     std::vector<EncodedImage> encode_batch(const std::vector<PreprocessedImage>& batch) {
         if (batch.empty()) return {};
         std::lock_guard<std::mutex> lk(encode_mu);
+        if (cpu) return cpu->encode_batch(batch);
         if (!elastic) {
             return encode_batch_loaded(batch);
         }
@@ -1110,6 +1116,7 @@ struct VisionEncoder::Impl {
     }
 
     void load_weights_from_source();
+    void load_cpu_weights_from_source(uint32_t n_threads);
 
     std::vector<EncodedImage> encode_batch_loaded(const std::vector<PreprocessedImage>& batch) {
         if (batch.empty()) return {};
@@ -1636,6 +1643,318 @@ void VisionEncoder::Impl::load_weights_from_source() {
     impl->weights_loaded = true;
 }
 
+// CPU-only weight loader: same tensor plumbing as load_weights_from_source(), but
+// every matrix lands in host RAM (F16/BF16 bits kept verbatim, everything else
+// dequantised to fp32) and is handed to a vision_cpu::CpuVit.
+void VisionEncoder::Impl::load_cpu_weights_from_source(uint32_t n_threads) {
+    using vision_cpu::HostMat;
+    vision_cpu::Weights w;
+    const std::string& path = source_path;
+
+    auto bits_kind = [](GgmlType t, HostMat::Kind& kind_out) -> bool {
+        switch (t) {
+            case GgmlType::F32: kind_out = HostMat::Kind::F32; return true;
+            case GgmlType::F16: kind_out = HostMat::Kind::F16; return true;
+            case GgmlType::BF16: kind_out = HostMat::Kind::BF16; return true;
+            default: return false;
+        }
+    };
+
+    if (is_fitq_container(path)) {
+        auto fitq = fitq::FitqFile::open(path);
+        w.spec = build_vision_spec_fitq(*fitq);
+        const auto& s = w.spec;
+        const uint32_t D = s.hidden_size;
+        const uint32_t P = s.patch_size;
+        const uint32_t patch_dim = 3u * P * P;
+        const uint32_t merge_dim = D * s.spatial_merge_size * s.spatial_merge_size;
+
+        auto take_f32 = [&](const std::string& name, uint64_t expected_ne) {
+            const auto& r = fitq->require(name);
+            uint64_t ne = 1;
+            for (uint64_t dim : r.shape) ne *= dim;
+            if (expected_ne > 0 && ne != expected_ne) {
+                throw std::runtime_error("FITQ vision: element count mismatch on " + name);
+            }
+            std::vector<float> tmp(static_cast<size_t>(ne));
+            if (r.kind == fitq::Kind::Exact) {
+                uint64_t nb = 0;
+                const uint8_t* raw = fitq->part_data(r, "data", &nb);
+                decode_exact_to_f32(r.dtype, raw, size_t(ne), tmp.data());
+            } else if (r.kind == fitq::Kind::Int8Row) {
+                if (r.shape.size() != 2) {
+                    throw std::runtime_error("FITQ vision: expected 2D int8row tensor for " + name);
+                }
+                const uint64_t rows = r.shape[0];
+                const uint32_t cols = uint32_t(r.shape[1]);
+                const uint8_t* u8 = fitq->part_data(r, "u8");
+                const auto* sc = reinterpret_cast<const uint16_t*>(fitq->part_data(r, "scale"));
+                for (uint64_t row = 0; row < rows; ++row) {
+                    fitq::decode_int8row_row(u8, sc, cols, row, tmp.data() + row * cols);
+                }
+            } else {
+                throw std::runtime_error("FITQ vision: unsupported kind for " + name);
+            }
+            return tmp;
+        };
+        auto take_mat = [&](const std::string& name, uint32_t K, uint32_t N) {
+            const auto& r = fitq->require(name);
+            if (r.shape.size() != 2 || uint32_t(r.shape[0]) != N || uint32_t(r.shape[1]) != K) {
+                throw std::runtime_error("FITQ vision: shape mismatch on " + name);
+            }
+            HostMat m{};
+            m.N = N;
+            m.K = K;
+            if (r.kind == fitq::Kind::Exact) {
+                uint64_t nb = 0;
+                const uint8_t* raw = fitq->part_data(r, "data", &nb);
+                if (!bits_kind(exact_dtype_to_ggml(r.dtype), m.kind)) {
+                    throw std::runtime_error("FITQ vision: unsupported exact dtype on " + name);
+                }
+                const uint64_t elem = (m.kind == HostMat::Kind::F32) ? 4ull : 2ull;
+                if (nb != uint64_t(N) * K * elem) {
+                    throw std::runtime_error("FITQ vision: byte size mismatch on " + name);
+                }
+                m.data.assign(raw, raw + nb);
+            } else if (r.kind == fitq::Kind::Int8Row) {
+                m.kind = HostMat::Kind::F32;
+                m.data.resize(size_t(N) * K * sizeof(float));
+                auto* dst = reinterpret_cast<float*>(m.data.data());
+                const uint8_t* u8 = fitq->part_data(r, "u8");
+                const auto* sc = reinterpret_cast<const uint16_t*>(fitq->part_data(r, "scale"));
+                for (uint32_t row = 0; row < N; ++row) {
+                    fitq::decode_int8row_row(u8, sc, K, row, dst + size_t(row) * K);
+                }
+            } else {
+                throw std::runtime_error("FITQ vision: unsupported matrix kind on " + name);
+            }
+            return m;
+        };
+
+        {
+            const auto& pe = fitq->require("model.visual.patch_embed.proj.weight");
+            if (pe.kind != fitq::Kind::Exact || pe.shape.size() != 5 ||
+                uint32_t(pe.shape[0]) != D || uint32_t(pe.shape[1]) != 3u ||
+                uint32_t(pe.shape[3]) != P || uint32_t(pe.shape[4]) != P) {
+                throw std::runtime_error(
+                    "FITQ vision: invalid model.visual.patch_embed.proj.weight shape/kind");
+            }
+            const uint32_t T_p = uint32_t(pe.shape[2]);
+            const uint64_t total_elems = uint64_t(D) * 3ull * T_p * P * P;
+            uint64_t nb = 0;
+            const uint8_t* raw = fitq->part_data(pe, "data", &nb);
+            std::vector<float> full(static_cast<size_t>(total_elems));
+            decode_exact_to_f32(pe.dtype, raw, size_t(total_elems), full.data());
+            w.patch_w.assign(size_t(D) * patch_dim, 0.0f);
+            const size_t hw = size_t(P) * P;
+            for (uint32_t oc = 0; oc < D; ++oc) {
+                for (uint32_t c = 0; c < 3u; ++c) {
+                    for (uint32_t tt = 0; tt < T_p; ++tt) {
+                        const size_t src_off = ((size_t(oc) * 3u + c) * T_p + tt) * hw;
+                        const size_t dst_off = (size_t(oc) * 3u + c) * hw;
+                        for (size_t i = 0; i < hw; ++i) w.patch_w[dst_off + i] += full[src_off + i];
+                    }
+                }
+            }
+        }
+        w.patch_b = take_f32("model.visual.patch_embed.proj.bias", D);
+        w.pos_emb = take_f32("model.visual.pos_embed.weight", uint64_t(s.num_pos_embed) * D);
+
+        w.blocks.resize(s.depth);
+        for (uint32_t il = 0; il < s.depth; ++il) {
+            const std::string pfx = "model.visual.blocks." + std::to_string(il) + ".";
+            auto& b = w.blocks[il];
+            b.ln1_w = take_f32(pfx + "norm1.weight", D);
+            b.ln1_b = take_f32(pfx + "norm1.bias", D);
+            b.ln2_w = take_f32(pfx + "norm2.weight", D);
+            b.ln2_b = take_f32(pfx + "norm2.bias", D);
+            b.qkv_w = take_mat(pfx + "attn.qkv.weight", D, 3u * D);
+            b.qkv_b = take_f32(pfx + "attn.qkv.bias", 3u * D);
+            b.out_w = take_mat(pfx + "attn.proj.weight", D, D);
+            b.out_b = take_f32(pfx + "attn.proj.bias", D);
+            b.up_w = take_mat(pfx + "mlp.linear_fc1.weight", D, s.intermediate_size);
+            b.up_b = take_f32(pfx + "mlp.linear_fc1.bias", s.intermediate_size);
+            b.down_w = take_mat(pfx + "mlp.linear_fc2.weight", s.intermediate_size, D);
+            b.down_b = take_f32(pfx + "mlp.linear_fc2.bias", D);
+        }
+        w.post_ln_w = take_f32("model.visual.merger.norm.weight", D);
+        w.post_ln_b = take_f32("model.visual.merger.norm.bias", D);
+        w.mm0_w = take_mat("model.visual.merger.linear_fc1.weight", merge_dim, merge_dim);
+        w.mm0_b = take_f32("model.visual.merger.linear_fc1.bias", merge_dim);
+        w.mm2_w = take_mat("model.visual.merger.linear_fc2.weight", merge_dim, s.projection_dim);
+        w.mm2_b = take_f32("model.visual.merger.linear_fc2.bias", s.projection_dim);
+
+        const long ps_raw = ::sysconf(_SC_PAGESIZE);
+        const uint64_t ps = ps_raw > 0 ? uint64_t(ps_raw) : 4096ull;
+        for (const auto& r : fitq->records()) {
+            if (r.name.rfind("model.visual.", 0) != 0) continue;
+            for (const auto& prt : r.parts) {
+                uint64_t nb = 0;
+                const uint8_t* ptr = fitq->part_data(r, prt.name, &nb);
+                madvise_pageout_range(ptr, nb, ps);
+            }
+        }
+    } else {
+        GgufFile gguf = GgufFile::open(path);
+        w.spec = build_vision_spec(gguf);
+        const auto& s = w.spec;
+        const uint32_t D = s.hidden_size;
+        const uint32_t P = s.patch_size;
+        const uint32_t patch_dim = 3u * P * P;
+        const uint32_t merge_dim = D * s.spatial_merge_size * s.spatial_merge_size;
+
+        // F32 .scale side tensors (FP8 F8_E4M3 mmproj), host pointers only.
+        std::map<std::string, SideEntry> side_map;
+        for (const auto& t : gguf.tensors()) {
+            if (t.name.size() <= 6 || t.name.compare(t.name.size() - 6, 6, ".scale") != 0) continue;
+            if (t.ggml_type_id != uint32_t(GgmlType::F32)) {
+                throw std::runtime_error("mmproj GGUF: side tensor " + t.name + " is not F32");
+            }
+            SideEntry se{};
+            se.host_ptr = reinterpret_cast<const float*>(gguf.tensor_view(t).data);
+            se.n_dims = t.n_dims;
+            for (uint32_t d = 0; d < GGML_MAX_DIMS; ++d) se.ne[d] = t.ne[d];
+            side_map[t.name] = se;
+        }
+
+        auto dequant_rows = [&](const GgufTensorInfo& t, float* dst, uint32_t K, uint32_t N,
+                                const SideEntry* se) {
+            const GgmlType gtype = static_cast<GgmlType>(t.ggml_type_id);
+            if (!dequant_supported(gtype)) {
+                throw std::runtime_error("mmproj GGUF unsupported quant type on " + t.name);
+            }
+            const auto& ti = ggml_type_info(gtype);
+            const uint64_t row_bytes = (uint64_t(K) / ti.block_size) * ti.type_size;
+            const uint8_t* raw = gguf.tensor_view(t).data;
+            for (uint32_t r = 0; r < N; ++r) {
+                float* dst_row = dst + size_t(r) * K;
+                dequantize_row(gtype, raw + r * row_bytes, dst_row, K);
+                if (se && se->host_ptr) {
+                    if (se->n_dims == 2 && se->ne[0] > 0 && se->ne[1] > 0) {
+                        const uint32_t bk = uint32_t(K / se->ne[0]);
+                        const uint32_t bn = uint32_t(N / se->ne[1]);
+                        const uint32_t rn = bn ? (r / bn) : 0u;
+                        for (uint32_t c = 0; c < K; ++c) {
+                            const uint32_t ck = bk ? (c / bk) : 0u;
+                            dst_row[c] *= se->host_ptr[size_t(rn) * se->ne[0] + ck];
+                        }
+                    } else {
+                        const uint64_t count = (se->n_dims >= 1 && se->ne[0] > 0) ? se->ne[0] : 1ull;
+                        const uint64_t bn = (count == 1ull) ? N : (N / count);
+                        const float sc = se->host_ptr[bn ? (r / bn) : 0ull];
+                        for (uint32_t c = 0; c < K; ++c) dst_row[c] *= sc;
+                    }
+                }
+            }
+        };
+        auto take_f32 = [&](const std::string& name, uint64_t expected_ne) {
+            const GgufTensorInfo* t = gguf.find_tensor(name);
+            if (!t) throw std::runtime_error("mmproj GGUF missing tensor: " + name);
+            const uint64_t ne = tensor_nelements(*t);
+            if (expected_ne > 0 && ne != expected_ne) {
+                throw std::runtime_error("mmproj GGUF: element count mismatch on " + name);
+            }
+            std::vector<float> tmp(static_cast<size_t>(ne));
+            const uint32_t row_elems = uint32_t(t->ne[0]);
+            dequant_rows(*t, tmp.data(), row_elems, uint32_t(ne / row_elems), nullptr);
+            return tmp;
+        };
+        auto take_mat = [&](const std::string& name, uint32_t K, uint32_t N) {
+            const GgufTensorInfo* t = gguf.find_tensor(name);
+            if (!t) throw std::runtime_error("mmproj GGUF missing tensor: " + name);
+            if (t->n_dims != 2 || uint32_t(t->ne[0]) != K || uint32_t(t->ne[1]) != N) {
+                throw std::runtime_error("mmproj GGUF shape mismatch on " + name);
+            }
+            const SideEntry* se = nullptr;
+            if (auto it = side_map.find(scale_name_for(name)); it != side_map.end()) se = &it->second;
+            HostMat m{};
+            m.N = N;
+            m.K = K;
+            HostMat::Kind kind{};
+            if (!se && bits_kind(static_cast<GgmlType>(t->ggml_type_id), kind)) {
+                m.kind = kind;
+                const uint8_t* raw = gguf.tensor_view(*t).data;
+                m.data.assign(raw, raw + t->nbytes);
+                return m;
+            }
+            m.kind = HostMat::Kind::F32;
+            m.data.resize(size_t(N) * K * sizeof(float));
+            dequant_rows(*t, reinterpret_cast<float*>(m.data.data()), K, N, se);
+            return m;
+        };
+
+        {
+            const GgufTensorInfo* w0 = gguf.find_tensor("v.patch_embd.weight");
+            if (!w0 || tensor_nelements(*w0) != uint64_t(D) * patch_dim) {
+                throw std::runtime_error("mmproj GGUF: missing or invalid v.patch_embd.weight");
+            }
+            w.patch_w.assign(size_t(D) * patch_dim, 0.0f);
+            std::vector<float> tmp(size_t(D) * patch_dim);
+            auto accum_patch = [&](const GgufTensorInfo* t) {
+                dequant_rows(*t, tmp.data(), patch_dim, D, nullptr);
+                for (size_t i = 0; i < tmp.size(); ++i) w.patch_w[i] += tmp[i];
+            };
+            accum_patch(w0);
+            if (const GgufTensorInfo* w1 = gguf.find_tensor("v.patch_embd.weight.1")) {
+                if (tensor_nelements(*w1) != uint64_t(D) * patch_dim) {
+                    throw std::runtime_error("mmproj GGUF: invalid v.patch_embd.weight.1");
+                }
+                accum_patch(w1);
+            }
+        }
+        w.patch_b = take_f32("v.patch_embd.bias", D);
+        w.pos_emb = take_f32("v.position_embd.weight", uint64_t(s.num_pos_embed) * D);
+
+        w.blocks.resize(s.depth);
+        for (uint32_t il = 0; il < s.depth; ++il) {
+            const std::string pfx = "v.blk." + std::to_string(il) + ".";
+            auto& b = w.blocks[il];
+            b.ln1_w = take_f32(pfx + "ln1.weight", D);
+            b.ln1_b = take_f32(pfx + "ln1.bias", D);
+            b.ln2_w = take_f32(pfx + "ln2.weight", D);
+            b.ln2_b = take_f32(pfx + "ln2.bias", D);
+            b.qkv_w = take_mat(pfx + "attn_qkv.weight", D, 3u * D);
+            b.qkv_b = take_f32(pfx + "attn_qkv.bias", 3u * D);
+            b.out_w = take_mat(pfx + "attn_out.weight", D, D);
+            b.out_b = take_f32(pfx + "attn_out.bias", D);
+            b.up_w = take_mat(pfx + "ffn_up.weight", D, s.intermediate_size);
+            b.up_b = take_f32(pfx + "ffn_up.bias", s.intermediate_size);
+            b.down_w = take_mat(pfx + "ffn_down.weight", s.intermediate_size, D);
+            b.down_b = take_f32(pfx + "ffn_down.bias", D);
+        }
+        w.post_ln_w = take_f32("v.post_ln.weight", D);
+        w.post_ln_b = take_f32("v.post_ln.bias", D);
+        w.mm0_w = take_mat("mm.0.weight", merge_dim, merge_dim);
+        w.mm0_b = take_f32("mm.0.bias", merge_dim);
+        w.mm2_w = take_mat("mm.2.weight", merge_dim, s.projection_dim);
+        w.mm2_b = take_f32("mm.2.bias", s.projection_dim);
+
+        const long ps_raw = ::sysconf(_SC_PAGESIZE);
+        const uint64_t ps = ps_raw > 0 ? uint64_t(ps_raw) : 4096ull;
+        for (const auto& t : gguf.tensors()) {
+            const TensorView tv = gguf.tensor_view(t);
+            madvise_pageout_range(tv.data, t.nbytes, ps);
+        }
+    }
+
+    spec = w.spec;
+    cpu = std::make_unique<vision_cpu::CpuVit>(std::move(w), n_threads);
+    est_vram = 0;
+    total_vram = 0;
+    weights_loaded = true;
+}
+
+std::unique_ptr<VisionEncoder> VisionEncoder::open_cpu(const std::string& mmproj_or_fitq_path,
+                                                       uint32_t n_threads) {
+    auto impl = std::make_unique<Impl>();
+    impl->dev = nullptr;
+    impl->stream = nullptr;
+    impl->source_path = mmproj_or_fitq_path;
+    impl->elastic = false;
+    impl->load_cpu_weights_from_source(n_threads);
+    return std::unique_ptr<VisionEncoder>(new VisionEncoder(std::move(impl)));
+}
+
 std::unique_ptr<VisionEncoder> VisionEncoder::open(const std::string& mmproj_or_fitq_path,
                                                    rt::Device& dev, rt::StreamHandle stream) {
     auto impl = std::make_unique<Impl>();
@@ -1685,6 +2004,12 @@ const VisionSpec& VisionEncoder::spec() const { return impl_->spec; }
 uint64_t          VisionEncoder::vram_bytes() const { return impl_->total_vram; }
 uint64_t          VisionEncoder::estimated_vram_bytes() const { return impl_->est_vram; }
 bool              VisionEncoder::is_elastic() const { return impl_->elastic; }
+bool              VisionEncoder::is_cpu() const { return impl_->cpu != nullptr; }
+uint64_t          VisionEncoder::host_bytes() const {
+    return impl_->cpu ? impl_->cpu->weight_bytes() : 0ull;
+}
+uint32_t VisionEncoder::cpu_threads() const { return impl_->cpu ? impl_->cpu->n_threads() : 0u; }
+const char* VisionEncoder::cpu_isa() const { return impl_->cpu ? impl_->cpu->isa_name() : "none"; }
 
 void VisionEncoder::validate_for_model(const ModelSpec& model_spec) const {
     if (impl_->spec.projection_dim != model_spec.hidden) {

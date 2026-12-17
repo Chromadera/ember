@@ -52,7 +52,7 @@ ember-server --model qwen4-35b-a3b-nv4-q8dense.gguf \
 | `--mtp` / `--mtp-model FILE` | Speculative MTP drafting: `--mtp` uses an embedded head inside the main GGUF; `--mtp-model` loads a standalone MTP GGUF. Mutually exclusive with `--dflash2`. |
 | `--dflash2 PATH` | DFlash2 block-diffusion drafter (`.fitq` or HF directory); `--dflash2-codebooks-ram` pins codebooks in RAM (also auto-enabled when free VRAM < 1.5 GiB). |
 | `--no-suffix-draft` | Disable the default-on lossless 4-gram suffix drafter. |
-| `--mmproj FILE` / `--no-vision` / `--vision-resident` | Vision projector override, opt-out, or permanent VRAM residency (default: auto-detect embedded FITQ vision → sibling/parent `mmproj*.gguf` ranked `FP8 > Q8 > BF16/F16`, elastic on-demand VRAM in hybrid/tight setups). |
+| `--mmproj FILE` / `--no-vision` / `--vision-resident` / `--vision-cpu` | Vision projector override, opt-out, permanent VRAM residency, or CPU-only encoding (weights in host RAM, 0 MiB VRAM, `--cpu-threads` pool). Default: auto-detect embedded FITQ vision → sibling/parent `mmproj*.gguf` ranked `FP8 > Q8 > BF16/F16`, elastic on-demand VRAM in hybrid/tight setups. |
 | `--print-memory` | Print the engine placement/memory plan after loading and exit. |
 
 Use `ember-inspect <model.gguf|model.fitq|dir>` to inspect tensor layout and estimate VRAM/RAM placement before loading.

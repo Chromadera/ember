@@ -7,6 +7,7 @@ minor versions may change CLI flags or the API surface, and each release documen
 
 ### Added
 - **WebP vision inputs:** `image/webp` (lossy, lossless, alpha) now decodes in `ember-server` (`image_url` data URIs / `file://`) and `ember-cli --image`. libwebp is taken from the system (`libwebp-dev`) or fetched as a pinned source tarball at configure time (`EMBER_WEBP`, decoder only); `-DEMBER_WEBP=OFF` builds without it.
+- **CPU-only vision (`--vision-cpu`):** runs the whole Qwen3-VL ViT + merger on the host (AVX-512 / AVX2+FMA / scalar GEMMs on the `--cpu-threads` pool, weights kept in RAM as F16/BF16 bits, 0 MiB VRAM) for setups that need every byte of VRAM for the LLM. Also in `ember-cli`. `test_vision --cpu-parity` checks it against the HIP encoder (cosine ≥ 0.99999 on real `mmproj-F16` weights).
 - **Expert placement summary on load:** `Engine::open` now prints `[ember] experts: <resident>/<total> resident in VRAM (<pct>, <GiB>), <cold> left in host RAM (<GiB>, anonymous store|file-backed mmap) | <layers> x <experts>` right after the expert cache is built.
 
 ## 0.2.0-beta.1 — 2026-12-15

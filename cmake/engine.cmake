@@ -13,6 +13,7 @@ if(EMBER_ENABLE_HIP)
         ${CMAKE_CURRENT_LIST_DIR}/../src/model/engine_hip.hip
         ${CMAKE_CURRENT_LIST_DIR}/../src/model/engine.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../src/vision/vision_encoder.cpp
+        ${CMAKE_CURRENT_LIST_DIR}/../src/vision/vision_cpu.cpp
     )
     set_source_files_properties(
         ${CMAKE_CURRENT_LIST_DIR}/../src/model/engine_hip.hip
@@ -40,6 +41,7 @@ if(EMBER_ENABLE_HIP)
             ${CMAKE_CURRENT_LIST_DIR}/../src/model/engine_weights.cpp
             ${CMAKE_CURRENT_LIST_DIR}/../src/model/engine.cpp
             ${CMAKE_CURRENT_LIST_DIR}/../src/vision/vision_encoder.cpp
+            ${CMAKE_CURRENT_LIST_DIR}/../src/vision/vision_cpu.cpp
             PROPERTIES COMPILE_OPTIONS "${EMBER_WARN_FLAGS}"
         )
         set_source_files_properties(
