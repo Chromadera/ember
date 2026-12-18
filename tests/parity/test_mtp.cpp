@@ -25,6 +25,11 @@
 //
 // Always (CPU): sparse vs dense sampler equivalence + sparse chi-square.
 //
+// `--mtp-draft-vocab N` / `--ngram-table <path>` apply to every model-backed check. With a
+// capped draft vocabulary and `EMBER_HEAD_SCREEN=0`, checks 4, 5 and 7 run through the chained
+// MTP round (all draft steps in one graph); `EMBER_MTP_CHAIN=0` runs the same checks through
+// the per-step draft loop.
+//
 // `--bench-json <path>`: interleaved A/B decode throughput (plain decode_step vs
 // stochastic MTP d=2 / d=3 on the GPU sparse path, and d=3 on the legacy host
 // path), Thinking-mode sampling, raw per-prompt JSON.
@@ -55,6 +60,15 @@
 namespace fs = std::filesystem;
 
 namespace {
+
+// Optional engine settings shared by every model-backed check (set from argv).
+uint32_t    g_mtp_draft_vocab = 0; // --mtp-draft-vocab N: MTP draft steps score LM-head rows [0, N)
+std::string g_ngram_table;         // --ngram-table PATH: external PLE n-gram table
+
+void apply_model_opts(ember::EngineConfig& ecfg) {
+    ecfg.mtp_draft_vocab = g_mtp_draft_vocab;
+    ecfg.ngram_table_path = g_ngram_table;
+}
 
 void test_spec_sampling_chi2() {
     // Target p and intentionally mismatched draft q over V = 16
@@ -607,6 +621,7 @@ void test_model_mtp_identity(const std::string& model_path, const std::string& m
     ecfg.mtp_adaptive = false; // fixed d=3 for exhaustive rollback coverage
     ecfg.online_lfu = false;
     ecfg.vram_cap_gib = vram_cap_gib;
+    apply_model_opts(ecfg);
     auto eng = ember::Engine::open(model_path, ecfg);
     std::cout << "[test_mtp] engine: hybrid=" << (eng->is_hybrid() ? "yes" : "no")
               << " vram_cap_gib=" << vram_cap_gib << "\n";
@@ -899,6 +914,7 @@ void diag_greedy(const std::string& model_path, ember::KvType kv_type, double vr
     ecfg.online_lfu = false;
     ecfg.enable_suffix_draft = false;
     ecfg.vram_cap_gib = vram_cap_gib;
+    apply_model_opts(ecfg);
     auto eng = ember::Engine::open(model_path, ecfg);
     auto tok = ember::Tokenizer::from_gguf(eng->gguf());
     const std::string prompt_src = std::string(EMBER_SOURCE_DIR) + "/README.md";
@@ -1019,6 +1035,7 @@ void diag_batch(const std::string& model_path, ember::KvType kv_type, double vra
     ecfg.use_hip_graph = true;
     ecfg.online_lfu = false;
     ecfg.vram_cap_gib = vram_cap_gib;
+    apply_model_opts(ecfg);
     auto eng = ember::Engine::open(model_path, ecfg);
     const uint32_t V = eng->spec().vocab;
     std::vector<int32_t> prompt;
@@ -1055,6 +1072,7 @@ void diag_sparse_legacy(const std::string& model_path, ember::KvType kv_type, do
     ecfg.mtp_adaptive = false;
     ecfg.online_lfu = false;
     ecfg.vram_cap_gib = vram_cap_gib;
+    apply_model_opts(ecfg);
     auto eng = ember::Engine::open(model_path, ecfg);
     auto tok = ember::Tokenizer::from_gguf(eng->gguf());
     const uint32_t V = eng->spec().vocab;
@@ -1308,6 +1326,7 @@ void run_stochastic_bench(const std::string& model_path, const std::string& mtp_
     ecfg.mtp_adaptive = false;
     ecfg.online_lfu = false; // static residency: no drift across interleaved cells
     ecfg.vram_cap_gib = vram_cap_gib;
+    apply_model_opts(ecfg);
     auto eng = ember::Engine::open(model_path, ecfg);
     auto tok = ember::Tokenizer::from_gguf(eng->gguf());
 
@@ -1488,6 +1507,10 @@ int main(int argc, char** argv) {
                 vram_cap_gib = std::stod(argv[++i]);
             } else if (a == "--chi2-trials" && i + 1 < argc) {
                 chi2_trials = uint32_t(std::stoul(argv[++i]));
+            } else if (a == "--mtp-draft-vocab" && i + 1 < argc) {
+                g_mtp_draft_vocab = uint32_t(std::stoul(argv[++i]));
+            } else if (a == "--ngram-table" && i + 1 < argc) {
+                g_ngram_table = argv[++i];
             } else if (a == "--bench-json" && i + 1 < argc) {
                 bench_json = argv[++i];
             } else if (a == "--bench-tokens" && i + 1 < argc) {

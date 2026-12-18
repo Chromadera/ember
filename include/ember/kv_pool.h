@@ -3,7 +3,8 @@
 //
 // Pool: pages of QSA_PAGE = 256 tokens (= 64 indexer blocks). A page holds,
 // for EVERY QSA layer, K and V for its 256 tokens at the configured KV type
-// plus the bf16 indexer block keys of its 64 blocks. Pages are carved from
+// plus the indexer block-key records of its 64 blocks (bf16, or int8 + fp32
+// scale when KvLayout::bkey_int8; see kv_bkey_rec_bytes). Pages are carved from
 // the elastic VramArena, so a solo slot can grow into the whole pool and KV
 // pressure evicts expert slots (never below the expert floor).
 //
@@ -43,6 +44,19 @@ const char* kv_type_name(KvType t);
 constexpr uint32_t kQsaPageTokens = 256; // QSA_PAGE
 constexpr uint32_t kQsaBlockSize  = 4;   // indexer block (tokens)
 
+// Indexer block-key record (one finalised 4-token block, one QSA layer):
+//   bf16 (legacy): [idx_dim] bf16                                  -> idx_dim * 2 B
+//   int8         : [idx_dim_pad] int8 codes | fp32 scale | pad     -> idx_dim_pad + 16 B
+// idx_dim_pad = idx_dim rounded up to 16 so every lane can issue 16-B loads and
+// the scale sits 16-B aligned. For idx_dim = 128: 256 B (bf16) vs 144 B (int8).
+// int8 codes are symmetric per-block absmax: q = rn(x * 127 / absmax), scale =
+// absmax / 127 (scale 0 and all-zero codes for an all-zero / invalidated block).
+constexpr uint32_t kv_bkey_pad_dim(uint32_t idx_dim) { return (idx_dim + 15u) & ~15u; }
+constexpr uint32_t kv_bkey_scale_off(uint32_t idx_dim) { return kv_bkey_pad_dim(idx_dim); }
+constexpr uint32_t kv_bkey_rec_bytes(uint32_t idx_dim, bool int8) {
+    return int8 ? (kv_bkey_pad_dim(idx_dim) + 16u) : idx_dim * 2u;
+}
+
 // Where a TokenPool keeps the K/V payload of an indexer block.
 //
 //   VramOnly   (default) — unchanged: one arena page holds 256 tokens of K/V
@@ -50,8 +64,9 @@ constexpr uint32_t kQsaBlockSize  = 4;   // indexer block (tokens)
 //
 //   HostTiered (Phase 4b/5, "Ember Host-Tiered QSA KV") —
 //     * `bkey` is decoupled and stays 100% VRAM-resident, packed densely as
-//       [slot][layer][max_blocks][idx_dim] bf16 (the indexer must see exact
-//       bf16 keys, so tiering them would change logits).
+//       [slot][layer][max_blocks] records of bkey_rec_bytes (bf16 or int8+scale;
+//       the indexer scans every key each step, so tiering them would cost PCIe
+//       bandwidth on the critical path).
 //     * K/V lives in a *cold store* of per-(slot, layer, block) 4-token blocks
 //       in pinned NON-COHERENT host RAM the GPU maps directly (zero-copy):
 //       8,192 B BF16 / 4,352 B Q8 / 2,304 B NVFP4 — every size a multiple of
@@ -79,7 +94,10 @@ struct KvLayout {
     uint32_t blocks_per_page = kQsaPageTokens / kQsaBlockSize;
     uint64_t kv_elems_per_token = 0;   // (kv_dim + v_dim) per layer
     uint64_t kv_bytes_per_token = 0;   // summed over layers
-    uint64_t bkey_bytes_per_token = 0; // indexer block keys, amortised (bf16)
+    uint64_t bkey_bytes_per_token = 0; // indexer block keys, amortised
+    uint32_t idx_dim = 0;              // indexer key dim (block-key columns)
+    bool     bkey_int8 = false;        // block keys stored as int8 + fp32 scale (see kv_bkey_rec_bytes)
+    uint32_t bkey_rec_bytes = 0;       // bytes of ONE block key record (kv_bkey_rec_bytes(idx_dim, bkey_int8))
     uint64_t k_tok_bytes = 0;          // one token's K in one layer
     uint64_t v_tok_bytes = 0;          // one token's V in one layer
     uint64_t bkey_layer_bytes = 0;     // all 64 block keys of one layer
@@ -93,7 +111,9 @@ struct KvLayout {
         return uint32_t((tokens + page_tokens - 1) / page_tokens);
     }
 };
-KvLayout kv_layout_for(const ModelSpec& spec, KvType t);
+// bkey_int8 selects the int8 block-key record (default false = legacy bf16, so
+// every existing caller/test keeps its layout).
+KvLayout kv_layout_for(const ModelSpec& spec, KvType t, bool bkey_int8 = false);
 
 // Offsets inside one slot's state record. fp32 unless noted.
 struct SlotStateLayout {
@@ -165,6 +185,13 @@ public:
         uint32_t hot_blocks_per_layer = 4096; // per (slot, layer) legacy; shared per layer when shared_host_pool
         uint32_t sink_blocks = 16;            // blocks [0, sink) prefer residency
         uint32_t recent_blocks = 256;         // most recent window prefers residency
+
+        // Indexer block keys as int8 + per-block fp32 scale instead of bf16
+        // (44% smaller, sdot4 scoring). Applies to BOTH storage modes (in-page
+        // keys for VramOnly, the decoupled VRAM array for HostTiered). Default
+        // false keeps every direct TokenPool test bit-identical; the engine
+        // enables it (EngineConfig::indexer_int8) for the 4x128 indexer shape.
+        bool bkey_int8 = false;
     };
 
     // The pool does not own device memory for pages (the arena does); it
@@ -315,9 +342,11 @@ public:
     uint32_t hot_blocks_per_layer() const { return cfg_.hot_blocks_per_layer; }
     uint32_t sink_blocks() const { return cfg_.sink_blocks; }
     uint32_t recent_blocks() const { return cfg_.recent_blocks; }
-    // Decoupled indexer block keys, VRAM, bf16 [slot][layer][max_blocks][idx_dim]
-    // (pool-wide [layer][max_blocks][idx_dim] when shared_host_pool()).
-    uint16_t* bkey_dev() const { return static_cast<uint16_t*>(bkey_dev_.dev); }
+    // Decoupled indexer block keys, VRAM, [slot][layer][max_blocks] records of
+    // layout().bkey_rec_bytes each (pool-wide [layer][max_blocks] when
+    // shared_host_pool()); bf16 or int8+scale per layout().bkey_int8.
+    uint8_t* bkey_dev() const { return static_cast<uint8_t*>(bkey_dev_.dev); }
+    uint32_t bkey_rec_bytes() const { return layout_.bkey_rec_bytes; }
     // Cold store, GPU-mapped pinned host memory, [slot][layer][max_blocks] blocks
     // (pool-wide [layer][max_blocks] when shared_host_pool()).
     uint8_t* cold_kv_dev() const { return static_cast<uint8_t*>(cold_kv_.dev); }
@@ -373,7 +402,7 @@ public:
     // alias a neighbour stream's blocks); legacy is [slot][layer].
     // nullptr for bad slot/layer/block (shared: also out of lease/pool).
     uint8_t*  cold_block_host(uint32_t slot, uint32_t layer, uint64_t local_blk) const;
-    uint16_t* bkey_block_dev(uint32_t slot, uint32_t layer, uint64_t local_blk) const;
+    uint8_t*  bkey_block_dev(uint32_t slot, uint32_t layer, uint64_t local_blk) const;
 
     // Drop the hot-cache entries of `slot` for blocks in
     // [first_dead_block, min(end_block, span_blocks)) (frees the slots they

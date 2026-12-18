@@ -129,6 +129,44 @@ __global__ void k_gather_rows_f32(const float* __restrict__ src,
     }
 }
 
+__global__ void k_embed_tokens_f32(const float* __restrict__ table,
+                                   const int32_t* __restrict__ tokens,
+                                   float* __restrict__ dst,
+                                   uint32_t count, uint32_t H, uint32_t n_rows) {
+    const uint32_t i = blockIdx.x;
+    if (i >= count) return;
+    const int32_t t = tokens[i];
+    const uint32_t r = (t < 0) ? 0u : (uint32_t(t) >= n_rows ? n_rows - 1u : uint32_t(t));
+    const float* srow = table + size_t(r) * H;
+    float* drow = dst + size_t(i) * H;
+    for (uint32_t j = threadIdx.x; j < H; j += blockDim.x) {
+        drow[j] = srow[j];
+    }
+}
+
+__global__ void k_build_verify_embd(const float* __restrict__ tok0_emb,
+                                    const float* __restrict__ table,
+                                    const int32_t* __restrict__ chain_tokens,
+                                    float* __restrict__ dst,
+                                    uint32_t B, uint32_t win, uint32_t H, uint32_t hc,
+                                    uint32_t n_rows) {
+    const uint32_t m = blockIdx.x;
+    if (m >= B * win) return;
+    const uint32_t b = m / win;
+    const uint32_t i = m % win;
+    const float* srow = tok0_emb + size_t(b) * H;
+    if (i > 0u) {
+        const int32_t t = chain_tokens[size_t(i - 1u) * B + b];
+        const uint32_t r = (t < 0) ? 0u : (uint32_t(t) >= n_rows ? n_rows - 1u : uint32_t(t));
+        srow = table + size_t(r) * H;
+    }
+    float* drow = dst + size_t(m) * hc * H;
+    for (uint32_t j = threadIdx.x; j < H; j += blockDim.x) {
+        const float v = srow[j];
+        for (uint32_t st = 0; st < hc; ++st) drow[size_t(st) * H + j] = v;
+    }
+}
+
 __global__ void k_scatter_rows_f32(const float* __restrict__ src,
                                    const uint32_t* __restrict__ row_idx,
                                    float* __restrict__ dst,
@@ -437,6 +475,22 @@ void hip_gather_rows_f32(rt::StreamHandle s, const float* src, const uint32_t* r
     if (count == 0 || D == 0) return;
     EMBER_ENG_LAUNCH(k_gather_rows_f32, dim3(count), dim3(kBlock), 0, static_cast<hipStream_t>(s),
                      src, row_idx_dev, dst, count, D);
+}
+
+void hip_embed_tokens_f32(rt::StreamHandle s, const float* table, const int32_t* tokens_dev,
+                          float* dst, uint32_t count, uint32_t H, uint32_t n_rows) {
+    if (count == 0 || H == 0 || n_rows == 0) return;
+    EMBER_ENG_LAUNCH(k_embed_tokens_f32, dim3(count), dim3(kBlock), 0, static_cast<hipStream_t>(s),
+                     table, tokens_dev, dst, count, H, n_rows);
+}
+
+void hip_build_verify_embd(rt::StreamHandle s, const float* tok0_emb, const float* table,
+                           const int32_t* chain_tokens_dev, float* dst, uint32_t B, uint32_t win,
+                           uint32_t H, uint32_t hc, uint32_t n_rows) {
+    if (B == 0 || win == 0 || H == 0 || hc == 0 || n_rows == 0) return;
+    EMBER_ENG_LAUNCH(k_build_verify_embd, dim3(B * win), dim3(kBlock), 0,
+                     static_cast<hipStream_t>(s), tok0_emb, table, chain_tokens_dev, dst, B, win, H,
+                     hc, n_rows);
 }
 
 void hip_scatter_rows_f32(rt::StreamHandle s, const float* src, const uint32_t* row_idx_dev,

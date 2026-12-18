@@ -170,6 +170,14 @@ EMBER_TEST(kv_layout_matches_design_table) {
     ember_test::expect_eq(nv.bytes_per_token(), uint64_t(6400), "35B nvfp4 B/token");
     ember_test::expect_near(double(nv.bytes_per_token()) / 1024.0, 6.25, 0.001,
                              "DESIGN row: 6.25 KiB");
+    ember_test::expect_eq(uint64_t(nv.bkey_rec_bytes), uint64_t(256), "bf16 block key = 128 x 2 B");
+    // int8 block keys: 128 int8 codes + fp32 scale, padded to 144 B -> 64 blocks x 144 B
+    // = 9216 B/layer/page = 36 B/token/layer (vs 64) -> 6400 - 10 x 28 = 6120 B/token.
+    const KvLayout nv8 = ember::kv_layout_for(s35, KvType::NVFP4, /*bkey_int8=*/true);
+    ember_test::expect_eq(uint64_t(nv8.bkey_rec_bytes), uint64_t(144), "int8 block key = 144 B");
+    ember_test::expect_eq(uint64_t(ember::kv_bkey_scale_off(128)), uint64_t(128), "int8 scale at +128");
+    ember_test::expect_eq(nv8.bytes_per_token(), uint64_t(6120), "35B nvfp4 + int8 keys B/token");
+    ember_test::expect_eq(nv8.page_bytes, uint64_t(6120) * 256, "int8-key page bytes");
 
     // Flash: 12 QSA layers, same per-layer dims
     const ModelSpec sf = spec_flash();

@@ -214,6 +214,16 @@ void hip_gather_rows_f32(rt::StreamHandle s, const float* src, const uint32_t* r
 // Scatter rows: dst[row_idx[i]][0..D-1] = src[i][0..D-1] for i in 0..count-1.
 void hip_scatter_rows_f32(rt::StreamHandle s, const float* src, const uint32_t* row_idx_dev,
                           float* dst, uint32_t count, uint32_t D);
+// Token embedding gather from an fp32 row table (chained MTP draft):
+// dst[i][0..H-1] = table[clamp(tokens[i], 0, n_rows - 1)][0..H-1] for i in 0..count-1.
+void hip_embed_tokens_f32(rt::StreamHandle s, const float* table, const int32_t* tokens_dev,
+                          float* dst, uint32_t count, uint32_t H, uint32_t n_rows);
+// Verify-window embedding build (uniform windows of `win` tokens for B slots): window row
+// m = b * win + i gets tok0_emb[b] when i == 0, else table[chain_tokens[(i - 1) * B + b]],
+// repeated over the hc streams: dst[m][s][0..H-1].
+void hip_build_verify_embd(rt::StreamHandle s, const float* tok0_emb, const float* table,
+                           const int32_t* chain_tokens_dev, float* dst, uint32_t B, uint32_t win,
+                           uint32_t H, uint32_t hc, uint32_t n_rows);
 // Increment per_slot_seen[slots[i] * V + tokens[i]] += 1 for i in 0..count-1.
 void hip_increment_seen_list_i32(rt::StreamHandle s, int32_t* per_slot_seen,
                                  const uint32_t* slots_dev, const int32_t* tokens_dev,

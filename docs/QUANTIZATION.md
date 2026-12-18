@@ -50,6 +50,8 @@ ember-server --model qwen4-35b-a3b-nv4-q8dense.gguf \
 | `--expert-profile FILE` | Pre-seed the hot-expert set from a routing profile. |
 | `--ngram-table PATH` | Override the embedded PLE n-gram table with an external sharded BF16/FP8 directory or `.gguf`. |
 | `--mtp` / `--mtp-model FILE` | Speculative MTP drafting: `--mtp` uses an embedded head inside the main GGUF; `--mtp-model` loads a standalone MTP GGUF. Mutually exclusive with `--dflash2`. |
+| `--mtp-draft-vocab N` | Score only LM-head rows `[0, N)` in MTP *draft* steps (verify stays full-vocab, lossless). `65536` cut ~0.4 ms per draft step on a Q8 head with the screened head off (+6% decode on English); `0` (default) = full vocab. Ignored when the 2-bit screened head is active. |
+| `--indexer-keys int8\|bf16` | QSA indexer block-key storage. `int8` (default): 128 int8 codes + fp32 scale per block (144 B vs 256 B), `sdot4` decode scoring, exact-int32 WMMA prefill scoring, bit-identical prefill/decode selections. `bf16`: legacy layout (`EMBER_INDEXER_INT8=0` does the same). |
 | `--dflash2 PATH` | DFlash2 block-diffusion drafter (`.fitq` or HF directory); `--dflash2-codebooks-ram` pins codebooks in RAM (also auto-enabled when free VRAM < 1.5 GiB). |
 | `--no-suffix-draft` | Disable the default-on lossless 4-gram suffix drafter. |
 | `--mmproj FILE` / `--no-vision` / `--vision-resident` | Vision projector override, opt-out, or permanent VRAM residency (default: auto-detect embedded FITQ vision → sibling/parent `mmproj*.gguf` ranked `FP8 > Q8 > BF16/F16`, elastic on-demand VRAM in hybrid/tight setups). |

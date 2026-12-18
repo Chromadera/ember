@@ -852,10 +852,18 @@ struct ServerContext {
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
 };
 
+// Prefill throughput over the tokens the GPU actually evaluated. prefill_ms
+// excludes the prefix-cache restore, so dividing the *whole* prompt by it
+// reports absurd rates (1e6 tok/s) on a cache hit that only prefills a tail.
+static double prompt_tps_of(const InferSummary& s) {
+    const uint64_t evaluated = s.prompt_tokens > s.cached_tokens ? s.prompt_tokens - s.cached_tokens : 0;
+    return s.prefill_ms > 0.0 ? double(evaluated) * 1000.0 / s.prefill_ms : 0.0;
+}
+
 static json::Object timings_json(const ServerContext& ctx, const InferSummary& s, const SpeculativeStats& spec0) {
     const double ttft_ms = s.restore_ms + s.prefill_ms;
     const double decode_tps = s.decode_ms > 0.0 ? double(s.generated_tokens) * 1000.0 / s.decode_ms : 0.0;
-    const double prompt_tps = s.prefill_ms > 0.0 ? double(s.prompt_tokens) * 1000.0 / s.prefill_ms : 0.0;
+    const double prompt_tps = prompt_tps_of(s);
     json::Object t{
         {"restore_ms", s.restore_ms},
         {"prefill_ms", s.prefill_ms},
@@ -906,7 +914,7 @@ static void record_activity(const ServerContext& ctx, const InferSummary& s, boo
     a.completion_tokens = s.generated_tokens;
     a.prompt_ms = s.prefill_ms;
     a.decode_ms = s.decode_ms;
-    a.prompt_tps = s.prefill_ms > 0.0 ? double(s.prompt_tokens) * 1000.0 / s.prefill_ms : 0.0;
+    a.prompt_tps = prompt_tps_of(s);
     a.decode_tps = s.decode_ms > 0.0 ? double(s.generated_tokens) * 1000.0 / s.decode_ms : 0.0;
     a.finish_reason = s.finish_reason;
     tel::record(a);
@@ -2243,6 +2251,7 @@ void print_usage(const char* argv0) {
               << "  --kv-type <bf16|q8|nvfp4>  KV cache format (default: nvfp4)\n"
               << "  --kv-tier <auto|host>      QSA KV placement (default: auto = pool decides; vram is a deprecated alias for auto)\n"
               << "  --kv-hot-blocks <n>        HostTiered VRAM hot blocks/layer (default: 4096)\n"
+              << "  --indexer-keys <int8|bf16> QSA indexer block-key storage (default: int8 = 144 B/block + sdot4 scoring)\n"
               << "  --max-ctx <n>              Shared KV context budget; 0 = auto (min(262144, model ctx_train))\n"
               << "  --prefill-chunk <n>        Prefill chunk window W (default: 2048)\n"
               << "  --slots <n>                Concurrent active slots/streams, 1..4 (default: 4; --streams is an alias)\n"
@@ -2255,6 +2264,8 @@ void print_usage(const char* argv0) {
               << "  --mtp-model <path.gguf>    MTP using a SEPARATE head attached to the model (implies --mtp)\n"
               << "  --mtp-draft <1..5>         Max MTP draft tokens (default: 3)\n"
               << "  --mtp-fixed                Disable adaptive MTP draft depth (always use --mtp-draft)\n"
+              << "  --mtp-draft-vocab <n>      Score only the first n LM-head rows in MTP draft steps (0 = full vocab;\n"
+              << "                             verify stays full-vocab and lossless; ignored with the screened head)\n"
               << "  --dflash2-block-size <N>   Max DFlash2 verify block width 2..8 (default: 8)\n"
               << "  --dflash2-codebooks-ram    Keep DFlash2 selector codebooks in pinned RAM\n"
               << "  --dflash2-fixed            Disable adaptive DFlash2 verify width\n"
@@ -2379,6 +2390,13 @@ int main(int argc, char** argv) {
             else if (a == "--mtp-model") { ecfg.mtp_model_path = need_arg(i, "--mtp-model"); ecfg.enable_mtp = true; }
             else if (a == "--mtp-draft") ecfg.mtp_max_draft = uint32_t(std::stoul(need_arg(i, "--mtp-draft")));
             else if (a == "--mtp-fixed") ecfg.mtp_adaptive = false;
+            else if (a == "--mtp-draft-vocab") ecfg.mtp_draft_vocab = uint32_t(std::stoul(need_arg(i, "--mtp-draft-vocab")));
+            else if (a == "--indexer-keys") {
+                const std::string t = need_arg(i, "--indexer-keys");
+                if (t == "int8") ecfg.indexer_int8 = true;
+                else if (t == "bf16") ecfg.indexer_int8 = false;
+                else { std::fprintf(stderr, "bad --indexer-keys (int8|bf16)\n"); return 2; }
+            }
             else if (a == "--dflash2") { ecfg.dflash2_model_path = need_arg(i, "--dflash2"); ecfg.enable_dflash2 = true; }
             else if (a == "--dflash2-block-size") ecfg.dflash2_max_verify = uint32_t(std::stoul(need_arg(i, "--dflash2-block-size")));
             else if (a == "--dflash2-codebooks-ram") ecfg.dflash2_codebooks_in_ram = true;

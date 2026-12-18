@@ -6,7 +6,9 @@
 //   2. KV append into TokenPool pages for KvType::{BF16, Q8, NVFP4}.
 //   3. Indexer: q_idx RMSNorm + RoPE; raw key open-block buffer; block key
 //      finalisation (fp32 mean -> bf16 cast -> k_norm -> RoPE at block start ->
-//      bf16 in pool page); bf16-input/fp32-acc ReLU-sum block scoring;
+//      bf16 OR int8+fp32-scale record in the pool, KvLayout::bkey_int8);
+//      bf16-input/fp32-acc ReLU-sum block scoring (int8 keys: on-the-fly int8
+//      query quantisation + sdot4, 8 lanes per block);
 //      top-512 radix select (<=11-bit digits, <=8 KiB LDS, exact boundary pass,
 //      lowest-index tie-break); dense fast path when visible <= 2051.
 //   4. Split-K sparse flash-decode (GQA 12:1 Flash / 8:1 35B, scale 1/16,
@@ -108,7 +110,7 @@ struct QsaPoolView {
     // `span_start` is unused/null. Hot-cache dirs stay per-slot/local either way.
     bool           host_shared_pool = false;
     const uint32_t* span_start = nullptr; // device [n_slots] uint32 (global block start), valid iff host_shared_pool
-    uint16_t*      bkey_base = nullptr;   // legacy [slot][layer][max_blocks][idx_dim] bf16 (VRAM); shared [layer][max_blocks][idx_dim]
+    uint8_t*       bkey_base = nullptr;   // legacy [slot][layer][max_blocks] records (VRAM); shared [layer][max_blocks]; record = kv_layout.bkey_rec_bytes
     uint8_t*       cold_kv = nullptr;     // legacy [slot][layer][max_blocks] blocks (mapped host RAM); shared [layer][max_blocks] blocks
     uint8_t*       hot_cache = nullptr;   // [slot][layer][hot_blocks] blocks (VRAM)
     int32_t*       hot_dir = nullptr;     // [slot][layer][max_blocks] (-1 cold, >=0 hot slot)
@@ -118,7 +120,7 @@ struct QsaPoolView {
     int32_t*       promote_miss = nullptr;  // [n_slots][cap] int2 (block, hot_slot)
     uint64_t       kv_block_bytes = 0;    // 4 * (k_tok + v_tok)
     uint32_t       bkey_max_blocks = 0;   // per (slot, layer) block count
-    uint32_t       bkey_stride = 0;       // idx_dim, in bf16 elements
+    uint32_t       bkey_stride = 0;       // bytes per block-key record (== kv_layout.bkey_rec_bytes)
     uint32_t       hot_blocks = 0;        // hot slots per (slot, layer)
     uint32_t       promote_capacity = 0;  // miss entries per slot per step
     uint32_t       sink_blocks = 0;
@@ -153,7 +155,7 @@ inline QsaPoolView make_qsa_pool_view(const TokenPool& pool, const VramArena& ar
         v.promote_miss = pool.promote_miss_dev();
         v.kv_block_bytes = pool.kv_block_bytes();
         v.bkey_max_blocks = pool.max_blocks();
-        v.bkey_stride = uint32_t(pool.layout().bkey_layer_bytes / pool.layout().blocks_per_page / 2);
+        v.bkey_stride = pool.layout().bkey_rec_bytes;
         v.hot_blocks = pool.hot_blocks_per_layer();
         v.promote_capacity = pool.promote_capacity();
         v.sink_blocks = pool.sink_blocks();
