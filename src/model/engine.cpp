@@ -101,6 +101,16 @@ struct SpecDistMetaBlock {
 };
 static_assert(sizeof(SpecDistMetaBlock) <= 2048);
 
+// Fixed pinned+device parameter block for the chained MTP draft graph (all draft steps of a
+// round in one captured graph): per-step QSA token metadata and, for stochastic rounds, the
+// per-step per-slot uniforms the on-device draft pick consumes. One H2D per round.
+constexpr uint32_t kMtpChainMaxSteps = 5u; // == the largest accepted cfg.mtp_max_draft
+struct MtpChainMetaBlock {
+    kern::QsaTokMeta tok_meta[kMtpChainMaxSteps][16]{};
+    double           u01[kMtpChainMaxSteps][16]{};
+};
+static_assert(sizeof(MtpChainMetaBlock) <= 8192);
+
 // Phase 6A: On-disk `.embkv` turn-boundary snapshot binary header (144 bytes).
 constexpr char     kEmbKvMagic[8] = {'E', 'M', 'B', 'K', 'V', '0', '0', '1'};
 constexpr uint32_t kEmbKvVersion = 2u; // v2: model_fingerprint folds sampled weight bytes
@@ -781,12 +791,39 @@ struct Engine::Impl {
         rt::HostBuffer h_dist_out{};          // sparse_dist_out_capacity(max_batch) (pinned)
         uint8_t*       d_dist_out = nullptr;  // sparse_dist_out_capacity(max_batch) (device)
 
+        // Chained round (EMBER_MTP_CHAIN, default on): every draft step of a round runs in
+        // one captured graph with the draft tokens embedded on the device, and the verify
+        // layers that need no host data (those before the PLE layer) are queued right behind
+        // it, so the host waits once for the drafts instead of once per draft step and the
+        // PLE row gather overlaps GPU work.
+        //   chain_mode: 0 = off, 1 = chained draft only, 2 = chained draft + early verify.
+        // The fp32 embedding rows a draft can produce ([0, embd_table_rows)) live in pinned
+        // host memory the GPU addresses directly (no VRAM).
+        uint32_t        chain_mode = 2;
+        bool            chain_enabled = false;
+        rt::HostBuffer  h_embd_table{};        // [embd_table_rows][H] fp32, GPU-mapped host memory
+        uint32_t        embd_table_rows = 0;
+        rt::HostBuffer  h_chain_meta{};        // MtpChainMetaBlock (pinned)
+        uint8_t*        d_chain_meta = nullptr; // MtpChainMetaBlock (device)
+        rt::HostBuffer  h_chain_tokens{};      // [kMtpChainMaxSteps * 16] int32 (pinned)
+        int32_t*        d_chain_tokens = nullptr; // [steps][B] int32, compact
+        rt::HostBuffer  h_tok0_emb{};          // [max_batch][H] fp32 (pinned)
+        float*          d_tok0_emb = nullptr;  // [max_batch][H] embeddings of each slot's input token
+        rt::EventHandle ev_chain_tok = nullptr; // recorded after the chain's token D2H
+        // Second pinned staging copy of the verify meta block: rounds alternate between the
+        // two, so a round may fill its block while the previous round's commit / extend H2Ds
+        // (which read the other copy) are still in flight.
+        rt::HostBuffer  h_verify_meta_alt{};
+        uint32_t        verify_meta_flip = 0;
+
         // How a captured draft/verify graph ends: 0 = logits stay in d_logits (host path),
         // 1 = GPU greedy argmax, 2 = GPU sparse filtered distributions.
         enum SampleMode : uint8_t { kSampleHost = 0, kSampleGreedy = 1, kSampleSparse = 2 };
 
         struct MtpGraphKey {
-            uint8_t  kind = 0; // 0 = draft, 1 = verify, 2 = gdn_commit
+            // 0 = draft step, 1 = verify, 2 = gdn_commit, 3 = chained draft (M_total = steps),
+            // 4 = verify layers before the PLE layer, 5 = verify from the PLE layer to the head
+            uint8_t  kind = 0;
             uint32_t B = 0;
             uint32_t M_total = 0;
             bool     is_sparse = false;
@@ -805,7 +842,9 @@ struct Engine::Impl {
             rt::GraphExecHandle exec = nullptr;
             uint64_t            last_used = 0;
         };
-        static constexpr size_t    kMaxMtpGraphCache = 16;
+        // Per QSA variant a slot count can keep 1 commit + per window size (2 verify parts or
+        // 1 whole verify) + 1 chained draft per depth live: 16 at mtp_max_draft = 5.
+        static constexpr size_t    kMaxMtpGraphCache = 24;
         static constexpr size_t    kMaxMtpGraphCacheHybrid = 12;
         std::vector<MtpGraphEntry> graph_cache;
         uint64_t                   graph_use_seq = 0;
@@ -1172,6 +1211,12 @@ struct Engine::Impl {
         if (mtp.h_seen_slots.host) dev->free_host(mtp.h_seen_slots);
         if (mtp.h_seen_tokens.host) dev->free_host(mtp.h_seen_tokens);
         if (mtp.h_ext_embd.host) dev->free_host(mtp.h_ext_embd);
+        if (mtp.h_verify_meta_alt.host) dev->free_host(mtp.h_verify_meta_alt);
+        if (mtp.h_embd_table.host) dev->free_host(mtp.h_embd_table);
+        if (mtp.h_chain_meta.host) dev->free_host(mtp.h_chain_meta);
+        if (mtp.h_chain_tokens.host) dev->free_host(mtp.h_chain_tokens);
+        if (mtp.h_tok0_emb.host) dev->free_host(mtp.h_tok0_emb);
+        if (mtp.ev_chain_tok) dev->destroy_event(mtp.ev_chain_tok);
         if (mtp.ev_commit_h2d_done) dev->destroy_event(mtp.ev_commit_h2d_done);
         for (auto& ge : dflash.draft_graph_cache) {
             if (ge.exec) {
@@ -2223,6 +2268,63 @@ struct Engine::Impl {
             mtp.d_row_idx = alloc_ws<uint32_t>(M, "mtp.ws.row_idx");
             mtp.h_row_idx = dev->alloc_host(M * sizeof(uint32_t), "mtp.h_row_idx");
             mtp.h_ext_embd = dev->alloc_host(M * H * sizeof(float), "mtp.h_ext_embd");
+
+            // Chained round: decode the embedding rows a draft can produce into GPU-mapped
+            // pinned host memory (the embedding table itself is host-only; no VRAM is spent).
+            // Skipped, leaving the per-step draft loop, when the device cannot map host
+            // memory or the rows would exceed 1 GiB (an uncapped draft vocabulary).
+            const char* chain_env = std::getenv("EMBER_MTP_CHAIN");
+            mtp.chain_mode = (chain_env && chain_env[0] != '\0')
+                ? uint32_t(std::clamp(std::atoi(chain_env), 0, 2))
+                : 2u;
+            const uint64_t chain_rows =
+                (cfg.mtp_draft_vocab > 0u && cfg.mtp_draft_vocab < V) ? cfg.mtp_draft_vocab : V;
+            const uint64_t chain_table_bytes = chain_rows * H * sizeof(float);
+            constexpr uint64_t kChainTableMaxBytes = 1ull << 30;
+            if (mtp.chain_mode != 0u && cfg.use_hip_graph &&
+                cfg.mtp_max_draft <= kMtpChainMaxSteps && M <= 16u &&
+                chain_table_bytes <= kChainTableMaxBytes) {
+                rt::HostBuffer tb =
+                    dev->alloc_host_mapped_noncoherent(chain_table_bytes, "mtp.h_embd_table");
+                if (tb.mapped && tb.dev != nullptr) {
+                    float* rows_f = static_cast<float*>(tb.host);
+                    for (uint64_t t = 0; t < chain_rows; ++t) {
+                        dequant_loaded_embd_row(weights, uint32_t(H), int32_t(t), rows_f + t * H);
+                    }
+                    mtp.h_embd_table = std::move(tb);
+                    mtp.embd_table_rows = uint32_t(chain_rows);
+                    mtp.h_chain_meta =
+                        dev->alloc_host(sizeof(MtpChainMetaBlock), "mtp.h_chain_meta");
+                    std::memset(mtp.h_chain_meta.host, 0, sizeof(MtpChainMetaBlock));
+                    mtp.d_chain_meta =
+                        alloc_ws<uint8_t>(sizeof(MtpChainMetaBlock), "mtp.ws.chain_meta");
+                    mtp.h_chain_tokens = dev->alloc_host(
+                        uint64_t(kMtpChainMaxSteps) * 16u * sizeof(int32_t), "mtp.h_chain_tokens");
+                    mtp.d_chain_tokens =
+                        alloc_ws<int32_t>(uint64_t(kMtpChainMaxSteps) * 16u, "mtp.ws.chain_tokens");
+                    mtp.h_tok0_emb = dev->alloc_host(M * H * sizeof(float), "mtp.h_tok0_emb");
+                    mtp.d_tok0_emb = alloc_ws<float>(M * H, "mtp.ws.tok0_emb");
+                    mtp.ev_chain_tok = dev->make_event();
+                    mtp.chain_enabled = true;
+                } else if (tb.host) {
+                    dev->free_host(tb);
+                }
+            }
+            if (mtp.chain_mode != 0u) {
+                if (mtp.chain_enabled) {
+                    std::fprintf(stderr,
+                                 "[ember] mtp chained round: ready (mode %u, %u draft rows, "
+                                 "%.0f MiB pinned host)\n",
+                                 mtp.chain_mode, mtp.embd_table_rows,
+                                 double(chain_table_bytes) / double(1ull << 20));
+                } else {
+                    std::fprintf(stderr, "[ember] mtp chained round: off (%s)\n",
+                                 chain_table_bytes > kChainTableMaxBytes
+                                     ? "draft row table over 1 GiB; set --mtp-draft-vocab"
+                                     : "needs hipGraph, draft depth <= 5, batch <= 16 and "
+                                       "GPU-mapped host memory");
+                }
+            }
         }
         if (mtp.enabled || dflash.enabled) {
             if (spec.ple.present) {
@@ -2249,6 +2351,9 @@ struct Engine::Impl {
             }
             mtp.h_verify_meta = dev->alloc_host(sizeof(VerifyMetaBlock), "spec.h_verify_meta");
             std::memset(mtp.h_verify_meta.host, 0, sizeof(VerifyMetaBlock));
+            mtp.h_verify_meta_alt =
+                dev->alloc_host(sizeof(VerifyMetaBlock), "spec.h_verify_meta_alt");
+            std::memset(mtp.h_verify_meta_alt.host, 0, sizeof(VerifyMetaBlock));
             mtp.d_verify_meta = alloc_ws<uint8_t>(sizeof(VerifyMetaBlock), "spec.ws.verify_meta");
             mtp.d_gdn_spans = reinterpret_cast<VerifyMetaBlock*>(mtp.d_verify_meta)->gdn_spans;
             mtp.d_seen_slots = alloc_ws<uint32_t>(M, "spec.ws.seen_slots");
@@ -8593,6 +8698,7 @@ struct Engine::Impl {
         const auto mtp_t0 = measure_round ? MtpClk::now() : MtpClk::time_point{};
         const uint64_t captures_before = graph_capture_count;
         MtpClk::time_point mtp_t_draft{}, mtp_t_verify{}, mtp_t_commit{}, mtp_t_ext{};
+        MtpClk::time_point mtp_t_vembed{}, mtp_t_vple{}, mtp_t_vlaunch{};
         const uint32_t bi_cost = MtpRuntime::cost_bucket(B);
         bool any_override = false;
         for (uint32_t b = 0; b < B; ++b) {
@@ -8814,14 +8920,18 @@ struct Engine::Impl {
                                 : V;
 
         // Run MTP fusion + 1 QSA(+MoE+head) layer over M_rows tokens.
-        // Inputs: mtp.d_e_emb [M_rows][H] and h_in_ptr [M_rows][hcd].
+        // Inputs: e_emb_ptr (default mtp.d_e_emb) [M_rows][H] and h_in_ptr [M_rows][hcd].
+        // graph_tok_meta (default d_qsa_tok_meta) is the device [M_rows] QsaTokMeta the
+        // capture-safe decode QSA reads when graph_qsa is set.
         auto run_mtp_layer = [&](uint32_t M_rows, const kern::QsaSlotSpan* spans, uint32_t n_spans,
                                  const float* h_in_ptr, bool compute_post_and_logits,
                                  float* out_hidden_ptr, bool graph_qsa = false,
                                  bool graph_is_sparse = false, uint32_t graph_bucket = 0u,
-                                 bool verify_graph_qsa = false) {
-            kern::rmsnorm_plain(*dev, stream, mtp.d_e_emb, mw.enorm_f32, mtp.d_e_norm, M_rows, H,
-                                eps);
+                                 bool verify_graph_qsa = false,
+                                 const kern::QsaTokMeta* graph_tok_meta = nullptr,
+                                 const float* e_emb_ptr = nullptr) {
+            kern::rmsnorm_plain(*dev, stream, e_emb_ptr ? e_emb_ptr : mtp.d_e_emb, mw.enorm_f32,
+                                mtp.d_e_norm, M_rows, H, eps);
             kern::rmsnorm_plain(*dev, stream, h_in_ptr, mw.hnorm_f32, mtp.d_h_norm, M_rows, hcd,
                                 eps);
             detail::hip_mtp_concat_eh(stream, mtp.d_e_norm, mtp.d_h_norm, mtp.d_eh_in, M_rows, hc,
@@ -8848,7 +8958,8 @@ struct Engine::Impl {
                                                d_qsa_qg, d_qsa_k, d_qsa_v, d_qsa_idx, d_qsa_out,
                                                d_qsa_ws, qsa_ws_bytes);
             } else if (graph_qsa) {
-                kern::qsa_forward_graph(*dev, stream, mtp_qcfg, mtp.pool_view, d_qsa_tok_meta,
+                kern::qsa_forward_graph(*dev, stream, mtp_qcfg, mtp.pool_view,
+                                        graph_tok_meta ? graph_tok_meta : d_qsa_tok_meta,
                                         M_rows, graph_is_sparse, graph_bucket, mtp_qnw, d_qsa_qg,
                                         d_qsa_k, d_qsa_v, d_qsa_idx, d_qsa_out, d_qsa_ws,
                                         qsa_ws_bytes);
@@ -8932,11 +9043,14 @@ struct Engine::Impl {
             sync->record_and_sync(stream);
             mtp.has_pending_commit_h2d = false;
         };
+        // Host copy the row parsers read: the start of h_dist_out, or one chained draft
+        // step's region inside it.
+        const uint8_t* dist_host_base = static_cast<const uint8_t*>(mtp.h_dist_out.host);
         auto dist_header = [&](uint32_t r) -> const kern::SparseDistHeader& {
-            return reinterpret_cast<const kern::SparseDistHeader*>(mtp.h_dist_out.host)[r];
+            return reinterpret_cast<const kern::SparseDistHeader*>(dist_host_base)[r];
         };
         auto dist_row = [&](uint32_t rows, uint32_t Vv, uint32_t r, uint32_t b) -> spec::SparseDist {
-            const auto* base = static_cast<const uint8_t*>(mtp.h_dist_out.host);
+            const auto* base = dist_host_base;
             const auto* ent = reinterpret_cast<const kern::SparseDistEntry*>(
                 base + size_t(rows) * sizeof(kern::SparseDistHeader));
             uint64_t off = 0;
@@ -9039,7 +9153,504 @@ struct Engine::Impl {
         uint32_t d_max = 0;
         for (uint32_t b = 0; b < B; ++b) d_max = std::max(d_max, draft_d[b]);
 
-        if (d_max > 0) {
+        // Verify meta block: two pinned staging copies, alternated per round, so a chained
+        // round can fill this round's block while the previous round's commit / extend H2Ds
+        // (reading the other copy) are still in flight.
+        mtp.verify_meta_flip ^= 1u;
+        auto* hvm = static_cast<VerifyMetaBlock*>(
+            (mtp.verify_meta_flip != 0u ? mtp.h_verify_meta_alt : mtp.h_verify_meta).host);
+        auto* dvm = reinterpret_cast<VerifyMetaBlock*>(mtp.d_verify_meta);
+
+        // Verify window layout (filled by build_windows) and the verify emitter. Both are
+        // defined before drafting: a chained round queues the first verify layers right
+        // behind the draft chain.
+        std::vector<uint32_t> win_off(B, 0);
+        std::vector<uint32_t> win_len(B, 0);
+        std::vector<int32_t> all_win_tokens;
+        std::vector<kern::QsaSlotSpan> qsa_spans(B);
+        std::vector<kern::GdnVerifySpan> gdn_spans(B);
+        uint32_t M_total = 0;
+        uint32_t verify_max_nc = 0;
+
+        const auto& sl = states->layout();
+        const kern::GdnDims gdn_dims{
+            uint32_t(spec.gdn_key_dim),
+            uint32_t(spec.gdn_value_dim),
+            spec.gdn_qk_heads,
+            spec.gdn_v_heads,
+            weights_gdn_v_grouped,
+        };
+
+        // 4. Target verify forward pass over all spec.n_layers (M_total tokens).
+        // Emits layers [il_begin, il_end) and, with_tail, HC_final + LM head + sampling.
+        // A range may only start at layer 0 or right after a layer boundary; whether that
+        // boundary already produced the fused attention norm follows from has_ple, exactly
+        // as inside the loop.
+        auto emit_verify_compute = [&](bool graph_mode, bool graph_is_sparse,
+                                       uint32_t graph_bucket, uint32_t il_begin,
+                                       uint32_t il_end, bool with_tail) {
+            bool prev_ffn_fused = (il_begin > 0u) && !weights.layers[il_begin].has_ple;
+            for (uint32_t il = il_begin; il < il_end; ++il) {
+                const detail::LayerWeights& lw = weights.layers[il];
+
+                if (lw.has_ple) {
+                    if ((H % 32u) == 0u) {
+                        const kern::GemvMultiTarget ple_tgts[2] = {
+                            {lw.ple_key_bf16, {}, d_ple_key, hcd, 0u, 0u},
+                            {lw.ple_val_bf16, {}, d_ple_val, H, 0u, 0u},
+                        };
+                        kern::gemv_multi(*dev, stream, GgmlType::BF16, ple_tgts, 2u, d_ple_e,
+                                         kern::XKind::F32, M_total, H);
+                    } else {
+                        kern::ple_key_proj(*dev, stream, lw.ple_key_bf16, d_ple_e, d_ple_key,
+                                           M_total, hc, H, H);
+                        kern::ple_val_proj(*dev, stream, lw.ple_val_bf16, d_ple_e, d_ple_val,
+                                           M_total, H, H);
+                    }
+                    kern::ple_gate(*dev, stream, d_S, d_ple_key, lw.ple_norm_query_f32,
+                                   lw.ple_norm_key_f32, d_ple_val, d_ple_gv, M_total, hc, H, eps);
+                    kern::rmsnorm_grouped(*dev, stream, d_ple_gv, lw.ple_norm_conv_f32,
+                                          mtp.d_verify_ple_nconv, M_total, hc, H, eps);
+                    kern::ple_conv_verify_spans(
+                        *dev, stream, lw.ple_conv_bf16, d_ple_gv, mtp.d_verify_ple_nconv,
+                        states->buffer().dev, dvm->ple_spans, states->slot_bytes(),
+                        sl.ple_conv_off, d_ple_out, B, mtp.max_M_win, hc, H, spec.ple.conv_kernel,
+                        spec.ple.ngram_size, sl.ple_conv_len);
+                    detail::hip_add_f32(stream, d_S, d_ple_out, uint64_t(M_total) * hcd);
+                }
+
+                if (!prev_ffn_fused) {
+                    kern::rmsnorm_grouped(*dev, stream, d_S, lw.hc_attn_norm_f32, d_norm_s, M_total,
+                                          hc, H, eps);
+                }
+                kern::hc_down(*dev, stream, lw.hc_attn_down_bf16, d_norm_s, d_hc_t, M_total, hc, H,
+                              hclr);
+                kern::hc_mix_inject(*dev, stream, lw.hc_attn_up_bf16, lw.hc_attn_inj_bf16, d_hc_t,
+                                    d_norm_s, d_mix, d_inj, M_total, hc, H, hclr);
+
+                if (lw.kind == LayerKind::Gdn) {
+                    const uint32_t vd = uint32_t(spec.gdn_value_dim);
+                    run_gdn_projs(lw, M_total, d_mix, d_gdn_qkv, d_gdn_z, d_gdn_a, d_gdn_b,
+                                  /*use_pf_bufs=*/false);
+
+                    kern::gdn_step_verify_spans(
+                        *dev, stream, d_gdn_qkv, d_gdn_z, d_gdn_a, d_gdn_b, lw.ssm_conv_f32,
+                        lw.ssm_a_f32, lw.ssm_dt_bias_f32, lw.ssm_norm_f32, states->buffer().dev,
+                        dvm->gdn_spans, states->slot_bytes(), sl.gdn_state_off,
+                        sl.mtp_gdn_state_off, sl.gdn_conv_off, lw.sub_idx,
+                        mtp.gdn_scratch_for_layer(lw.sub_idx), mtp.gdn_scratch_stride, d_gdn_oraw,
+                        d_gdn_o, B, M_total, mtp.max_M_win, gdn_dims, 1e-6f, eps);
+
+                    run_proj(lw.ssm_out, d_gdn_o, d_y, M_total, H, vd, /*use_pf_bufs=*/false);
+                } else {
+                    float* layer_qsa_idx = mtp.qsa_idx_for_layer(lw.sub_idx, cfg.max_batch);
+                    run_qsa_projs(lw, M_total, d_mix, d_qsa_qg, d_qsa_k, d_qsa_v, layer_qsa_idx,
+                                  /*use_pf_bufs=*/false);
+
+                    const kern::QsaConfig qcfg =
+                        kern::QsaConfig::from_spec(spec, lw.sub_idx, cfg.kv_type);
+                    const kern::QsaNormWeights qnw{
+                        lw.attn_q_norm_f32,
+                        lw.attn_k_norm_f32,
+                        lw.idx_q_norm_f32,
+                        lw.idx_k_norm_f32,
+                    };
+                    if (graph_mode) {
+                        kern::qsa_forward_verify_graph(*dev, stream, qcfg, pool_view,
+                                                       dvm->qsa_tok_meta, dvm->qsa_spans, B,
+                                                       M_total, graph_is_sparse, graph_bucket, qnw,
+                                                       d_qsa_qg, d_qsa_k, d_qsa_v, layer_qsa_idx,
+                                                       d_qsa_out, d_qsa_ws, qsa_ws_bytes);
+                    } else {
+                        kern::qsa_forward_verify(*dev, stream, qcfg, pool_view, qsa_spans.data(), B,
+                                                 qnw, d_qsa_qg, d_qsa_k, d_qsa_v, layer_qsa_idx,
+                                                 d_qsa_out, d_qsa_ws, qsa_ws_bytes);
+                    }
+
+                    run_proj(lw.attn_output, d_qsa_out, d_y, M_total, H, out_k_dim,
+                             /*use_pf_bufs=*/false);
+                }
+
+                kern::hc_post_rmsnorm_grouped(*dev, stream, d_S, d_inj, d_y, lw.hc_ffn_norm_f32,
+                                              d_norm_s, M_total, hc, H, eps);
+                kern::hc_down(*dev, stream, lw.hc_ffn_down_bf16, d_norm_s, d_hc_t, M_total, hc, H,
+                              hclr);
+                kern::hc_mix_inject(*dev, stream, lw.hc_ffn_up_bf16, lw.hc_ffn_inj_bf16, d_hc_t,
+                                    d_norm_s, d_mix, d_inj, M_total, hc, H, hclr);
+
+                run_moe_decode_layer(il, M_total, graph_mode);
+
+                if (il + 1u < spec.n_layers) {
+                    if (!weights.layers[il + 1u].has_ple) {
+                        kern::hc_post_rmsnorm_grouped(*dev, stream, d_S, d_inj, d_y,
+                                                      weights.layers[il + 1u].hc_attn_norm_f32,
+                                                      d_norm_s, M_total, hc, H, eps);
+                        prev_ffn_fused = true;
+                    } else {
+                        kern::hc_post(*dev, stream, d_S, d_inj, d_y, M_total, hc, H);
+                        prev_ffn_fused = false;
+                    }
+                } else {
+                    // Final layer: hc_post_rmsnorm_grouped writes pre-final-mixer S to d_S AND
+                    // grouped-normed d_norm_s for HC_final. Save d_S to mtp.d_verify_hiddens!
+                    kern::hc_post_rmsnorm_grouped(*dev, stream, d_S, d_inj, d_y,
+                                                  weights.out_hc_norm_f32, d_norm_s, M_total, hc, H,
+                                                  eps);
+                    dev->memcpy_d2d(mtp.d_verify_hiddens, d_S,
+                                    uint64_t(M_total) * hcd * sizeof(float), stream);
+                    prev_ffn_fused = true;
+                }
+            }
+
+            if (!with_tail) return;
+
+            // Target HC_final + LM head -> d_logits [M_total][V]
+            kern::hc_down(*dev, stream, weights.out_hc_down_bf16, d_norm_s, d_hc_t, M_total, hc, H,
+                          hclr);
+            kern::hc_mix_inject(*dev, stream, weights.out_hc_up_bf16, weights.out_hc_dummy_inj_bf16,
+                                d_hc_t, d_norm_s, d_mix, d_inj, M_total, hc, H, hclr);
+            run_lm_head(d_mix, d_logits, M_total, screen_mtp, fast_gpu_greedy ? 1u : 24u);
+            if (fast_gpu_greedy) {
+                kern::sample_argmax_fast(*dev, stream, d_logits, d_sample_ws, d_out_tokens,
+                                         M_total, V);
+            } else if (fast_gpu_sparse) {
+                launch_sparse_dist(M_total, V);
+            }
+        };
+
+        // Slot b's window is [token_id, n_draft[b] drafts] at rows [win_off[b], +win_len[b]).
+        auto build_windows = [&](const std::vector<uint32_t>& n_draft) {
+            M_total = 0;
+            for (uint32_t b = 0; b < B; ++b) {
+                const uint32_t Mb = 1u + n_draft[b];
+                win_off[b] = M_total;
+                win_len[b] = Mb;
+                kern::QsaSlotSpan sp{};
+                sp.slot = batch[b].slot;
+                sp.pos_start = base_pos[b];
+                sp.M = Mb;
+                sp.rope_delta = slot_rope_delta[batch[b].slot];
+                if (slot_open_blk_valid[batch[b].slot]) {
+                    sp.has_open_blk_pos = true;
+                    sp.open_blk_pos[0] = slot_open_blk_pos[batch[b].slot][0];
+                    sp.open_blk_pos[1] = slot_open_blk_pos[batch[b].slot][1];
+                    sp.open_blk_pos[2] = slot_open_blk_pos[batch[b].slot][2];
+                }
+                qsa_spans[b] = sp;
+                gdn_spans[b] = kern::GdnVerifySpan{batch[b].slot, M_total, Mb, 0u};
+                M_total += Mb;
+            }
+        };
+        auto fill_win_tokens = [&]() {
+            all_win_tokens.clear();
+            for (uint32_t b = 0; b < B; ++b) {
+                all_win_tokens.push_back(batch[b].token_id);
+                for (uint32_t i = 0; i + 1u < win_len[b]; ++i) {
+                    all_win_tokens.push_back(drafts[b][i]);
+                }
+            }
+        };
+        // True once a chained round has appended its draft window to the MTP pool: the pool
+        // must be rolled back on a failed target append even though no draft token exists yet.
+        bool mtp_pool_ahead = false;
+        auto append_target_pool = [&]() {
+            uint32_t target_appended = 0;
+            for (uint32_t b = 0; b < B; ++b) {
+                if (!pool->append(batch[b].slot, win_len[b])) {
+                    for (uint32_t r = 0; r < target_appended; ++r) {
+                        pool->rollback(batch[r].slot, base_pos[r], stream);
+                    }
+                    for (uint32_t r = 0; r < B; ++r) {
+                        if (mtp_drafted[r] && (mtp_pool_ahead || !drafts[r].empty())) {
+                            mtp.pool->rollback(batch[r].slot, base_pos[r], stream);
+                            kern::qsa_rollback_layer_state(*dev, stream, mtp_qcfg, mtp.pool_view,
+                                                           batch[r].slot, base_pos[r], base_pos[r],
+                                                           nullptr, 0u);
+                        }
+                    }
+                    sync->record_and_sync(stream);
+                    mtp.has_pending_commit_h2d = false;
+                    throw std::runtime_error("engine::speculative_step: KV pool capacity exceeded");
+                }
+                ++target_appended;
+            }
+        };
+        // Fills this round's VerifyMetaBlock from the window layout and uploads it once.
+        // Returns the largest completed-block count across the window (QSA graph variant).
+        auto fill_verify_meta = [&]() -> uint32_t {
+            uint32_t max_nc = 0;
+            for (uint32_t b = 0; b < B; ++b) {
+                hvm->gdn_spans[b] = gdn_spans[b];
+                hvm->ple_spans[b] = kern::PleVerifySpan{batch[b].slot, win_off[b], win_len[b], 0u};
+                const uint32_t sl_id = batch[b].slot;
+                const int64_t rd = slot_rope_delta[sl_id];
+                kern::QsaVerifySpan vsp{};
+                vsp.slot = sl_id;
+                vsp.tok_off = win_off[b];
+                vsp.M = win_len[b];
+                vsp.open_blk_pos_valid = slot_open_blk_valid[sl_id] ? 1u : 0u;
+                vsp.pos_start = base_pos[b];
+                vsp.rope_delta = rd;
+                vsp.open_blk_pos_t = slot_open_blk_pos[sl_id][0];
+                vsp.open_blk_pos_h = slot_open_blk_pos[sl_id][1];
+                vsp.open_blk_pos_w = slot_open_blk_pos[sl_id][2];
+                hvm->qsa_spans[b] = vsp;
+                for (uint32_t u = 0; u < win_len[b]; ++u) {
+                    const uint32_t m = win_off[b] + u;
+                    const uint64_t pos = base_pos[b] + u;
+                    const uint32_t nc = uint32_t((pos + 1ull) / kQsaBlockSize);
+                    const uint32_t tl = uint32_t((pos + 1ull) % kQsaBlockSize);
+                    max_nc = std::max(max_nc, nc);
+                    kern::QsaTokMeta tm{};
+                    tm.slot = sl_id;
+                    tm.slot_idx = b;
+                    tm.pos = pos;
+                    tm.n_complete = nc;
+                    tm.tail_len = tl;
+                    tm.rope_delta = rd;
+                    hvm->qsa_tok_meta[m] = tm;
+                    hvm->sample_params[m] = kern::SampleParams{};
+                }
+            }
+            dev->memcpy_h2d(mtp.d_verify_meta, hvm, sizeof(VerifyMetaBlock), stream);
+            return max_nc;
+        };
+
+        // 2b. Chained round: all draft steps in ONE captured graph and one host wait.
+        //   - Step s embeds its own output token on the device (fp32 rows in GPU-mapped host
+        //     memory) for step s + 1, so no per-step D2H / host embed / H2D / sync.
+        //   - The verify window is laid out up front (its length is fixed at 1 + d), the
+        //     target pool is appended and the verify meta uploaded before drafting, and the
+        //     verify layers below the PLE layer are queued right behind the chain: they run
+        //     while the host waits for the draft tokens and gathers their PLE rows.
+        // Exactness: greedy picks are the same argmax kernel over the same logits. Stochastic
+        // picks are made on the device from sample_sparse_dist output with uniforms drawn
+        // from a copy of the slot Rng; the host then replays the pick from the same bytes
+        // with the real Rng (one draw per step, as the per-step loop does). A disagreement
+        // (a device/host libm rounding difference at a CDF boundary) truncates that slot's
+        // usable drafts at that step; the emitted tokens stay an exact sample of the target.
+        // Falls back to the per-step loop for host sampling, presence penalty, head screening,
+        // suffix drafts, hybrid experts, ragged per-slot depths, or no GPU-mapped table.
+        uint32_t v_split = 0u; // verify layers [0, v_split) need no host data (no PLE yet)
+        if (mtp.chain_mode >= 2u && spec.ple.present) {
+            for (uint32_t il = 0; il < spec.n_layers; ++il) {
+                if (weights.layers[il].has_ple) {
+                    v_split = il;
+                    break;
+                }
+            }
+        }
+        bool chain_round = false;        // drafts came from the chained graph
+        bool v0_launched = false;        // verify layers [0, v_split) already queued
+        bool chain_v_sparse = false;     // QSA graph variant of this round's verify window
+        uint32_t chain_v_bkt = 0u;
+        std::vector<uint32_t> eff_d(B, 0u); // usable drafts per slot (<= drafts[b].size())
+        bool chain_ok = mtp.chain_enabled && cfg.use_hip_graph && d_max > 0u &&
+                        d_max <= kMtpChainMaxSteps && B <= 16u &&
+                        !hybrid.expert_cache.is_hybrid() && !return_logits && !screen_mtp &&
+                        !any_suffix &&
+                        (fast_gpu_greedy || (fast_gpu_sparse && !any_presence)) &&
+                        Vd <= mtp.embd_table_rows;
+        for (uint32_t b = 0; b < B && chain_ok; ++b) {
+            if (draft_d[b] != d_max) chain_ok = false;
+        }
+        bool chain_sp = false;
+        uint32_t chain_bkt = 0u;
+        if (chain_ok) {
+            auto* hcm = static_cast<MtpChainMetaBlock*>(mtp.h_chain_meta.host);
+            // Snapshot MTP open_keys before drafting so we can roll back cleanly to base_pos[b].
+            for (uint32_t b = 0; b < B; ++b) {
+                kern::qsa_snapshot_open_keys(*dev, stream, mtp.pool_view, batch[b].slot);
+                mtp_drafted[b] = 1u;
+            }
+            // Append the whole draft window to the MTP pool and lay out every step's QSA
+            // token metadata. All steps of one graph share a QSA variant (dense, or a sparse
+            // block bucket): a variant change or pool exhaustion ends the chain before it.
+            uint32_t d_chain = 0u;
+            for (uint32_t step = 0; step < d_max; ++step) {
+                uint32_t appended = 0u;
+                uint32_t max_nc = 0u;
+                bool stop = false;
+                for (uint32_t b = 0; b < B; ++b) {
+                    const uint32_t slot = batch[b].slot;
+                    const uint64_t pos = mtp.pool->pos(slot);
+                    if (!mtp.pool->append(slot, 1u)) {
+                        stop = true;
+                        break;
+                    }
+                    ++appended;
+                    const uint32_t nc = uint32_t((pos + 1ull) / kQsaBlockSize);
+                    const uint32_t tl = uint32_t((pos + 1ull) % kQsaBlockSize);
+                    max_nc = std::max(max_nc, nc);
+                    kern::QsaTokMeta tm{};
+                    tm.slot = slot;
+                    tm.slot_idx = b;
+                    tm.pos = pos;
+                    tm.n_complete = nc;
+                    tm.tail_len = tl;
+                    tm.rope_delta = slot_rope_delta[slot];
+                    if ((pos + 1ull) % kQsaBlockSize == 0ull && mtp_open_blk_valid[slot] &&
+                        (pos / kQsaBlockSize) == (base_pos[b] / kQsaBlockSize)) {
+                        tm.blk_pos_t = mtp_open_blk_pos[slot][0];
+                        tm.blk_pos_h = mtp_open_blk_pos[slot][1];
+                        tm.blk_pos_w = mtp_open_blk_pos[slot][2];
+                        tm.blk_pos_valid = 1u;
+                    }
+                    hcm->tok_meta[step][b] = tm;
+                }
+                const bool is_sp = (max_nc > qsa_budget);
+                const uint32_t bkt = is_sp ? kern::qsa_block_bucket(max_nc, max_blocks_cap) : 0u;
+                if (!stop && step > 0u && (is_sp != chain_sp || bkt != chain_bkt)) stop = true;
+                if (stop) {
+                    for (uint32_t r = 0; r < appended; ++r) {
+                        mtp.pool->rollback(batch[r].slot, base_pos[r] + step, stream);
+                    }
+                    break;
+                }
+                if (step == 0u) {
+                    chain_sp = is_sp;
+                    chain_bkt = bkt;
+                }
+                d_chain = step + 1u;
+            }
+            for (uint32_t b = 0; b < B; ++b) draft_d[b] = d_chain;
+            d_max = d_chain;
+            if (d_chain == 0u) chain_ok = false; // nothing to draft this round
+        }
+        if (chain_ok) {
+            chain_round = true;
+            mtp_pool_ahead = true;
+            const uint32_t d = d_max;
+            auto* hcm = static_cast<MtpChainMetaBlock*>(mtp.h_chain_meta.host);
+            auto* dcm = reinterpret_cast<MtpChainMetaBlock*>(mtp.d_chain_meta);
+            const float* embd_table = static_cast<const float*>(mtp.h_embd_table.dev);
+
+            // Verify window (length known up front), target pool, verify meta.
+            {
+                const std::vector<uint32_t> n_draft(B, d);
+                build_windows(n_draft);
+            }
+            append_target_pool();
+            verify_max_nc = fill_verify_meta();
+
+            // Gather target's last_hidden[slot_b] -> mtp.d_carry_hidden[b].
+            auto* slot_ids = static_cast<uint32_t*>(mtp.h_row_idx.host);
+            for (uint32_t b = 0; b < B; ++b) slot_ids[b] = batch[b].slot;
+            dev->memcpy_h2d(mtp.d_row_idx, slot_ids, uint64_t(B) * sizeof(uint32_t), stream);
+            detail::hip_gather_rows_f32(stream, mtp.d_last_hidden, mtp.d_row_idx,
+                                        mtp.d_carry_hidden, B, hcd);
+
+            // Input-token embeddings (any id, so decoded on the host): draft step 0 and row 0
+            // of each verify window.
+            float* tok0 = static_cast<float*>(mtp.h_tok0_emb.host);
+            for (uint32_t b = 0; b < B; ++b) {
+                embed_single_to_host(batch[b].token_id, tok0 + size_t(b) * H);
+            }
+            dev->memcpy_h2d(mtp.d_tok0_emb, tok0, uint64_t(B) * H * sizeof(float), stream);
+
+            if (fast_gpu_sparse) {
+                // No presence penalty in a chained round: the per-row sampler meta does not
+                // depend on earlier drafts, so one block serves every step.
+                for (uint32_t b = 0; b < B; ++b) set_dist_row(b, b, nullptr, 0u);
+                dev->memcpy_h2d(ddm, hdm, sizeof(SpecDistMetaBlock), stream);
+                // The uniforms the host will draw for steps 0..d-1, from a copy of each Rng.
+                for (uint32_t b = 0; b < B; ++b) {
+                    spec::Rng peek = slot_rngs[b];
+                    for (uint32_t s = 0; s < d; ++s) {
+                        hcm->u01[s][b] =
+                            (batch[b].sample.temperature > 0.0f) ? peek.next_f64() : 0.0;
+                    }
+                }
+            }
+            dev->memcpy_h2d(mtp.d_chain_meta, hcm, sizeof(MtpChainMetaBlock), stream);
+
+            const uint64_t step_cap = kern::sparse_dist_out_capacity(B);
+            const MtpRuntime::MtpGraphKey ckey{3u, B, d, chain_sp, chain_bkt, graph_sample_mode,
+                                               false};
+            run_mtp_graph(ckey, [&]() {
+                for (uint32_t s = 0; s < d; ++s) {
+                    int32_t* tok_s = mtp.d_chain_tokens + size_t(s) * B;
+                    run_mtp_layer(B, nullptr, B, mtp.d_carry_hidden,
+                                  /*compute_post_and_logits=*/true,
+                                  /*out_hidden_ptr=*/mtp.d_carry_hidden, /*graph_qsa=*/true,
+                                  chain_sp, chain_bkt, /*verify_graph_qsa=*/false,
+                                  dcm->tok_meta[s], s == 0u ? mtp.d_tok0_emb : mtp.d_e_emb);
+                    if (fast_gpu_greedy) {
+                        kern::sample_argmax_fast(*dev, stream, d_logits, d_sample_ws, tok_s, B,
+                                                 Vd);
+                    } else {
+                        uint8_t* dist_s = mtp.d_dist_out + size_t(s) * step_cap;
+                        kern::sample_sparse_dist(*dev, stream, d_logits, d_slot_seen, ddm->params,
+                                                 ddm->rows, d_sample_ws, dist_s, B, Vd);
+                        kern::sample_sparse_pick(*dev, stream, dist_s, ddm->params, dcm->u01[s],
+                                                 tok_s, B, Vd);
+                    }
+                    if (s + 1u < d) {
+                        detail::hip_embed_tokens_f32(stream, embd_table, tok_s, mtp.d_e_emb, B, H,
+                                                     mtp.embd_table_rows);
+                    }
+                }
+            });
+
+            // One D2H for every step's tokens (and sparse distributions), one event.
+            auto* chain_tok = static_cast<int32_t*>(mtp.h_chain_tokens.host);
+            dev->memcpy_d2h(chain_tok, mtp.d_chain_tokens, uint64_t(d) * B * sizeof(int32_t),
+                            stream);
+            if (fast_gpu_sparse) {
+                const uint64_t step_bytes = kern::sparse_dist_out_bytes(hdm->params, B, Vd);
+                dev->memcpy_d2h(mtp.h_dist_out.host, mtp.d_dist_out,
+                                uint64_t(d - 1u) * step_cap + step_bytes, stream);
+            }
+            dev->record_event(mtp.ev_chain_tok, stream);
+
+            // Queue the verify layers that need no host data behind the chain.
+            if (v_split > 0u) {
+                chain_v_sparse = (spec.n_qsa_layers() > 0) && (verify_max_nc > qsa_budget);
+                chain_v_bkt =
+                    chain_v_sparse ? kern::qsa_block_bucket(verify_max_nc, max_blocks_cap) : 0u;
+                const MtpRuntime::MtpGraphKey v0key{4u, B, M_total, chain_v_sparse, chain_v_bkt,
+                                                    MtpRuntime::kSampleHost, false};
+                run_mtp_graph(v0key, [&]() {
+                    detail::hip_build_verify_embd(stream, mtp.d_tok0_emb, embd_table,
+                                                  mtp.d_chain_tokens, d_S, B, 1u + d, H, hc,
+                                                  mtp.embd_table_rows);
+                    emit_verify_compute(true, chain_v_sparse, chain_v_bkt, 0u, v_split, false);
+                });
+                v0_launched = true;
+            }
+
+            // The one host wait of the draft phase.
+            dev->sync_event(mtp.ev_chain_tok);
+            mtp.has_pending_commit_h2d = false; // everything queued before the event is done
+            if (mtp_prof) mtp_t_draft = MtpClk::now();
+
+            for (uint32_t b = 0; b < B; ++b) {
+                drafts[b].resize(d);
+                for (uint32_t s = 0; s < d; ++s) drafts[b][s] = chain_tok[size_t(s) * B + b];
+                eff_d[b] = d;
+                if (!fast_gpu_sparse) continue;
+                // Replay the device picks with the real Rng (same draws, same order).
+                for (uint32_t s = 0; s < d; ++s) {
+                    dist_host_base =
+                        static_cast<const uint8_t*>(mtp.h_dist_out.host) + size_t(s) * step_cap;
+                    int32_t tok = 0;
+                    if (batch[b].sample.temperature <= 0.0f) {
+                        tok = dist_header(b).argmax;
+                    } else {
+                        spec::SparseDist q = dist_row(B, Vd, b, b);
+                        tok = spec::sample_categorical_sparse(q, slot_rngs[b]);
+                        draft_sparse[b].push_back(std::move(q));
+                    }
+                    if (tok != drafts[b][s]) {
+                        eff_d[b] = s; // drafts from this step on are not samples of q: unused
+                        break;
+                    }
+                }
+            }
+            dist_host_base = static_cast<const uint8_t*>(mtp.h_dist_out.host);
+        }
+
+        if (d_max > 0 && !chain_round) {
             // Snapshot MTP open_keys before drafting so we can roll back cleanly to base_pos[b].
             for (uint32_t b = 0; b < B; ++b) {
                 if (draft_d[b] > 0) {
@@ -9277,65 +9888,26 @@ struct Engine::Impl {
                 }
             }
         }
-        if (mtp_prof) {
+        if (mtp_prof && !chain_round) {
             sync->record_and_sync(stream);
             mtp_t_draft = MtpClk::now();
         }
 
         // 3. Build single batched target verify window M_total = sum(1 + d_b).
-        std::vector<uint32_t> win_off(B, 0);
-        std::vector<uint32_t> win_len(B, 0);
-        std::vector<int32_t> all_win_tokens;
-        std::vector<kern::QsaSlotSpan> qsa_spans(B);
-        std::vector<kern::GdnVerifySpan> gdn_spans(B);
-        uint32_t M_total = 0;
-        for (uint32_t b = 0; b < B; ++b) {
-            const uint32_t d = uint32_t(drafts[b].size());
-            const uint32_t Mb = 1u + d;
-            win_off[b] = M_total;
-            win_len[b] = Mb;
-            all_win_tokens.push_back(batch[b].token_id);
-            for (uint32_t i = 0; i < d; ++i) all_win_tokens.push_back(drafts[b][i]);
-            kern::QsaSlotSpan sp{};
-            sp.slot = batch[b].slot;
-            sp.pos_start = base_pos[b];
-            sp.M = Mb;
-            sp.rope_delta = slot_rope_delta[batch[b].slot];
-            if (slot_open_blk_valid[batch[b].slot]) {
-                sp.has_open_blk_pos = true;
-                sp.open_blk_pos[0] = slot_open_blk_pos[batch[b].slot][0];
-                sp.open_blk_pos[1] = slot_open_blk_pos[batch[b].slot][1];
-                sp.open_blk_pos[2] = slot_open_blk_pos[batch[b].slot][2];
-            }
-            qsa_spans[b] = sp;
-            gdn_spans[b] = kern::GdnVerifySpan{batch[b].slot, M_total, Mb, 0u};
-            M_total += Mb;
+        //    (A chained round laid its windows out, appended the pool and uploaded the verify
+        //    meta before drafting; only the tokens and the PLE rows are filled in here.)
+        if (!chain_round) {
+            for (uint32_t b = 0; b < B; ++b) eff_d[b] = uint32_t(drafts[b].size());
+            build_windows(eff_d);
         }
+        fill_win_tokens();
 
         // Append M_b tokens to target pool atomically.
-        uint32_t target_appended = 0;
-        for (uint32_t b = 0; b < B; ++b) {
-            if (!pool->append(batch[b].slot, win_len[b])) {
-                for (uint32_t r = 0; r < target_appended; ++r) {
-                    pool->rollback(batch[r].slot, base_pos[r], stream);
-                }
-                for (uint32_t r = 0; r < B; ++r) {
-                    if (mtp_drafted[r] && !drafts[r].empty()) {
-                        mtp.pool->rollback(batch[r].slot, base_pos[r], stream);
-                        kern::qsa_rollback_layer_state(*dev, stream, mtp_qcfg, mtp.pool_view,
-                                                       batch[r].slot, base_pos[r], base_pos[r],
-                                                       nullptr, 0u);
-                    }
-                }
-                sync->record_and_sync(stream);
-                mtp.has_pending_commit_h2d = false;
-                throw std::runtime_error("engine::speculative_step: KV pool capacity exceeded");
-            }
-            ++target_appended;
-        }
+        if (!chain_round) append_target_pool();
 
         // Embed all M_total verify tokens (repeated hc times) -> d_S
-        {
+        // (built on the device from the chain's tokens when the early verify layers ran).
+        if (!v0_launched) {
             float* emb_dst = static_cast<float*>(h_embd.host);
             for (uint32_t m = 0; m < M_total; ++m) {
                 embed_single_to_host(all_win_tokens[m], tmp_embd_row.data());
@@ -9346,6 +9918,7 @@ struct Engine::Impl {
             }
             dev->memcpy_h2d(d_S, emb_dst, uint64_t(M_total) * hcd * sizeof(float), stream);
         }
+        if (mtp_prof) mtp_t_vembed = MtpClk::now();
 
         // Snapshot PLE hashers & push verify windows
         std::vector<std::vector<int64_t>> ple_hash_snap(B);
@@ -9363,49 +9936,16 @@ struct Engine::Impl {
             ngram_gather->gather(ple_rows_host.data(), M_total);
             ngram_gather->copy_h2d(*dev, d_ple_e, M_total, stream);
         }
+        if (mtp_prof) mtp_t_vple = MtpClk::now();
 
         // Populate unified VerifyMetaBlock & copy once H2D
-        if (mtp.has_pending_commit_h2d && mtp.ev_commit_h2d_done) {
-            dev->sync_event(mtp.ev_commit_h2d_done);
-            mtp.has_pending_commit_h2d = false;
-        }
-        auto* hvm = static_cast<VerifyMetaBlock*>(mtp.h_verify_meta.host);
-        auto* dvm = reinterpret_cast<VerifyMetaBlock*>(mtp.d_verify_meta);
-        uint32_t verify_max_nc = 0;
-        for (uint32_t b = 0; b < B; ++b) {
-            hvm->gdn_spans[b] = gdn_spans[b];
-            hvm->ple_spans[b] = kern::PleVerifySpan{batch[b].slot, win_off[b], win_len[b], 0u};
-            const uint32_t sl_id = batch[b].slot;
-            const int64_t rd = slot_rope_delta[sl_id];
-            kern::QsaVerifySpan vsp{};
-            vsp.slot = sl_id;
-            vsp.tok_off = win_off[b];
-            vsp.M = win_len[b];
-            vsp.open_blk_pos_valid = slot_open_blk_valid[sl_id] ? 1u : 0u;
-            vsp.pos_start = base_pos[b];
-            vsp.rope_delta = rd;
-            vsp.open_blk_pos_t = slot_open_blk_pos[sl_id][0];
-            vsp.open_blk_pos_h = slot_open_blk_pos[sl_id][1];
-            vsp.open_blk_pos_w = slot_open_blk_pos[sl_id][2];
-            hvm->qsa_spans[b] = vsp;
-            for (uint32_t u = 0; u < win_len[b]; ++u) {
-                const uint32_t m = win_off[b] + u;
-                const uint64_t pos = base_pos[b] + u;
-                const uint32_t nc = uint32_t((pos + 1ull) / kQsaBlockSize);
-                const uint32_t tl = uint32_t((pos + 1ull) % kQsaBlockSize);
-                verify_max_nc = std::max(verify_max_nc, nc);
-                kern::QsaTokMeta tm{};
-                tm.slot = sl_id;
-                tm.slot_idx = b;
-                tm.pos = pos;
-                tm.n_complete = nc;
-                tm.tail_len = tl;
-                tm.rope_delta = rd;
-                hvm->qsa_tok_meta[m] = tm;
-                hvm->sample_params[m] = kern::SampleParams{};
+        if (!chain_round) {
+            if (mtp.has_pending_commit_h2d && mtp.ev_commit_h2d_done) {
+                dev->sync_event(mtp.ev_commit_h2d_done);
+                mtp.has_pending_commit_h2d = false;
             }
+            verify_max_nc = fill_verify_meta();
         }
-        dev->memcpy_h2d(mtp.d_verify_meta, hvm, sizeof(VerifyMetaBlock), stream);
         if (fast_gpu_sparse) {
             for (uint32_t b = 0; b < B; ++b) {
                 for (uint32_t i = 0; i < win_len[b]; ++i) {
@@ -9414,145 +9954,6 @@ struct Engine::Impl {
             }
             dev->memcpy_h2d(ddm, hdm, sizeof(SpecDistMetaBlock), stream);
         }
-
-        const auto& sl = states->layout();
-        const kern::GdnDims gdn_dims{
-            uint32_t(spec.gdn_key_dim),
-            uint32_t(spec.gdn_value_dim),
-            spec.gdn_qk_heads,
-            spec.gdn_v_heads,
-            weights_gdn_v_grouped,
-        };
-
-        // 4. Target verify forward pass over all spec.n_layers (M_total tokens).
-        auto emit_verify_compute = [&](bool graph_mode, bool graph_is_sparse,
-                                       uint32_t graph_bucket) {
-            bool prev_ffn_fused = false;
-            for (uint32_t il = 0; il < spec.n_layers; ++il) {
-                const detail::LayerWeights& lw = weights.layers[il];
-
-                if (lw.has_ple) {
-                    if ((H % 32u) == 0u) {
-                        const kern::GemvMultiTarget ple_tgts[2] = {
-                            {lw.ple_key_bf16, {}, d_ple_key, hcd, 0u, 0u},
-                            {lw.ple_val_bf16, {}, d_ple_val, H, 0u, 0u},
-                        };
-                        kern::gemv_multi(*dev, stream, GgmlType::BF16, ple_tgts, 2u, d_ple_e,
-                                         kern::XKind::F32, M_total, H);
-                    } else {
-                        kern::ple_key_proj(*dev, stream, lw.ple_key_bf16, d_ple_e, d_ple_key,
-                                           M_total, hc, H, H);
-                        kern::ple_val_proj(*dev, stream, lw.ple_val_bf16, d_ple_e, d_ple_val,
-                                           M_total, H, H);
-                    }
-                    kern::ple_gate(*dev, stream, d_S, d_ple_key, lw.ple_norm_query_f32,
-                                   lw.ple_norm_key_f32, d_ple_val, d_ple_gv, M_total, hc, H, eps);
-                    kern::rmsnorm_grouped(*dev, stream, d_ple_gv, lw.ple_norm_conv_f32,
-                                          mtp.d_verify_ple_nconv, M_total, hc, H, eps);
-                    kern::ple_conv_verify_spans(
-                        *dev, stream, lw.ple_conv_bf16, d_ple_gv, mtp.d_verify_ple_nconv,
-                        states->buffer().dev, dvm->ple_spans, states->slot_bytes(),
-                        sl.ple_conv_off, d_ple_out, B, mtp.max_M_win, hc, H, spec.ple.conv_kernel,
-                        spec.ple.ngram_size, sl.ple_conv_len);
-                    detail::hip_add_f32(stream, d_S, d_ple_out, uint64_t(M_total) * hcd);
-                }
-
-                if (!prev_ffn_fused) {
-                    kern::rmsnorm_grouped(*dev, stream, d_S, lw.hc_attn_norm_f32, d_norm_s, M_total,
-                                          hc, H, eps);
-                }
-                kern::hc_down(*dev, stream, lw.hc_attn_down_bf16, d_norm_s, d_hc_t, M_total, hc, H,
-                              hclr);
-                kern::hc_mix_inject(*dev, stream, lw.hc_attn_up_bf16, lw.hc_attn_inj_bf16, d_hc_t,
-                                    d_norm_s, d_mix, d_inj, M_total, hc, H, hclr);
-
-                if (lw.kind == LayerKind::Gdn) {
-                    const uint32_t vd = uint32_t(spec.gdn_value_dim);
-                    run_gdn_projs(lw, M_total, d_mix, d_gdn_qkv, d_gdn_z, d_gdn_a, d_gdn_b,
-                                  /*use_pf_bufs=*/false);
-
-                    kern::gdn_step_verify_spans(
-                        *dev, stream, d_gdn_qkv, d_gdn_z, d_gdn_a, d_gdn_b, lw.ssm_conv_f32,
-                        lw.ssm_a_f32, lw.ssm_dt_bias_f32, lw.ssm_norm_f32, states->buffer().dev,
-                        dvm->gdn_spans, states->slot_bytes(), sl.gdn_state_off,
-                        sl.mtp_gdn_state_off, sl.gdn_conv_off, lw.sub_idx,
-                        mtp.gdn_scratch_for_layer(lw.sub_idx), mtp.gdn_scratch_stride, d_gdn_oraw,
-                        d_gdn_o, B, M_total, mtp.max_M_win, gdn_dims, 1e-6f, eps);
-
-                    run_proj(lw.ssm_out, d_gdn_o, d_y, M_total, H, vd, /*use_pf_bufs=*/false);
-                } else {
-                    float* layer_qsa_idx = mtp.qsa_idx_for_layer(lw.sub_idx, cfg.max_batch);
-                    run_qsa_projs(lw, M_total, d_mix, d_qsa_qg, d_qsa_k, d_qsa_v, layer_qsa_idx,
-                                  /*use_pf_bufs=*/false);
-
-                    const kern::QsaConfig qcfg =
-                        kern::QsaConfig::from_spec(spec, lw.sub_idx, cfg.kv_type);
-                    const kern::QsaNormWeights qnw{
-                        lw.attn_q_norm_f32,
-                        lw.attn_k_norm_f32,
-                        lw.idx_q_norm_f32,
-                        lw.idx_k_norm_f32,
-                    };
-                    if (graph_mode) {
-                        kern::qsa_forward_verify_graph(*dev, stream, qcfg, pool_view,
-                                                       dvm->qsa_tok_meta, dvm->qsa_spans, B,
-                                                       M_total, graph_is_sparse, graph_bucket, qnw,
-                                                       d_qsa_qg, d_qsa_k, d_qsa_v, layer_qsa_idx,
-                                                       d_qsa_out, d_qsa_ws, qsa_ws_bytes);
-                    } else {
-                        kern::qsa_forward_verify(*dev, stream, qcfg, pool_view, qsa_spans.data(), B,
-                                                 qnw, d_qsa_qg, d_qsa_k, d_qsa_v, layer_qsa_idx,
-                                                 d_qsa_out, d_qsa_ws, qsa_ws_bytes);
-                    }
-
-                    run_proj(lw.attn_output, d_qsa_out, d_y, M_total, H, out_k_dim,
-                             /*use_pf_bufs=*/false);
-                }
-
-                kern::hc_post_rmsnorm_grouped(*dev, stream, d_S, d_inj, d_y, lw.hc_ffn_norm_f32,
-                                              d_norm_s, M_total, hc, H, eps);
-                kern::hc_down(*dev, stream, lw.hc_ffn_down_bf16, d_norm_s, d_hc_t, M_total, hc, H,
-                              hclr);
-                kern::hc_mix_inject(*dev, stream, lw.hc_ffn_up_bf16, lw.hc_ffn_inj_bf16, d_hc_t,
-                                    d_norm_s, d_mix, d_inj, M_total, hc, H, hclr);
-
-                run_moe_decode_layer(il, M_total, graph_mode);
-
-                if (il + 1u < spec.n_layers) {
-                    if (!weights.layers[il + 1u].has_ple) {
-                        kern::hc_post_rmsnorm_grouped(*dev, stream, d_S, d_inj, d_y,
-                                                      weights.layers[il + 1u].hc_attn_norm_f32,
-                                                      d_norm_s, M_total, hc, H, eps);
-                        prev_ffn_fused = true;
-                    } else {
-                        kern::hc_post(*dev, stream, d_S, d_inj, d_y, M_total, hc, H);
-                        prev_ffn_fused = false;
-                    }
-                } else {
-                    // Final layer: hc_post_rmsnorm_grouped writes pre-final-mixer S to d_S AND
-                    // grouped-normed d_norm_s for HC_final. Save d_S to mtp.d_verify_hiddens!
-                    kern::hc_post_rmsnorm_grouped(*dev, stream, d_S, d_inj, d_y,
-                                                  weights.out_hc_norm_f32, d_norm_s, M_total, hc, H,
-                                                  eps);
-                    dev->memcpy_d2d(mtp.d_verify_hiddens, d_S,
-                                    uint64_t(M_total) * hcd * sizeof(float), stream);
-                    prev_ffn_fused = true;
-                }
-            }
-
-            // Target HC_final + LM head -> d_logits [M_total][V]
-            kern::hc_down(*dev, stream, weights.out_hc_down_bf16, d_norm_s, d_hc_t, M_total, hc, H,
-                          hclr);
-            kern::hc_mix_inject(*dev, stream, weights.out_hc_up_bf16, weights.out_hc_dummy_inj_bf16,
-                                d_hc_t, d_norm_s, d_mix, d_inj, M_total, hc, H, hclr);
-            run_lm_head(d_mix, d_logits, M_total, screen_mtp, fast_gpu_greedy ? 1u : 24u);
-            if (fast_gpu_greedy) {
-                kern::sample_argmax_fast(*dev, stream, d_logits, d_sample_ws, d_out_tokens,
-                                         M_total, V);
-            } else if (fast_gpu_sparse) {
-                launch_sparse_dist(M_total, V);
-            }
-        };
 
         uint32_t n_hybrid_layers = 0u;
         if (hybrid.expert_cache.is_hybrid()) {
@@ -9564,13 +9965,24 @@ struct Engine::Impl {
         const bool use_doorbell = hybrid.doorbell_can_run(M_total);
         wait_pending_promote_on_stream();
         DoorbellStepGuard db_guard(*this, use_doorbell, M_total, n_hybrid_layers);
-        if (cfg.use_hip_graph && (!hybrid.expert_cache.is_hybrid() || use_doorbell)) {
+        if (v0_launched) {
+            // Layers [0, v_split) are already queued behind the draft chain; the PLE rows
+            // were gathered while they ran. Finish from the PLE layer through the head.
+            const MtpRuntime::MtpGraphKey vkey{5u, B, M_total, chain_v_sparse, chain_v_bkt,
+                                               graph_sample_mode, spec.ple.present};
+            run_mtp_graph(vkey, [&]() {
+                emit_verify_compute(true, chain_v_sparse, chain_v_bkt, v_split, spec.n_layers,
+                                    true);
+            });
+        } else if (cfg.use_hip_graph && (!hybrid.expert_cache.is_hybrid() || use_doorbell)) {
             const bool v_sparse = (spec.n_qsa_layers() > 0) && (verify_max_nc > qsa_budget);
             const uint32_t v_bkt =
                 v_sparse ? kern::qsa_block_bucket(verify_max_nc, max_blocks_cap) : 0u;
             const MtpRuntime::MtpGraphKey vkey{1u, B, M_total, v_sparse, v_bkt, graph_sample_mode,
                                                spec.ple.present};
-            run_mtp_graph(vkey, [&]() { emit_verify_compute(true, v_sparse, v_bkt); });
+            run_mtp_graph(vkey, [&]() {
+                emit_verify_compute(true, v_sparse, v_bkt, 0u, spec.n_layers, true);
+            });
         } else if (cfg.use_hip_graph && hybrid.expert_cache.is_hybrid() && !use_doorbell &&
                    hybrid_graph_enabled()) {
             const bool v_sparse = (spec.n_qsa_layers() > 0) && (verify_max_nc > qsa_budget);
@@ -9720,8 +10132,9 @@ struct Engine::Impl {
                 }
             });
         } else {
-            emit_verify_compute(false, false, 0u);
+            emit_verify_compute(false, false, 0u, 0u, spec.n_layers, true);
         }
+        if (mtp_prof) mtp_t_vlaunch = MtpClk::now();
 
         // 5. Lossless accept / reject.
         std::vector<uint32_t> commit_c(B, 1u);
@@ -9741,7 +10154,7 @@ struct Engine::Impl {
             }
 
             for (uint32_t b = 0; b < B; ++b) {
-                const uint32_t d = uint32_t(drafts[b].size());
+                const uint32_t d = eff_d[b];
                 uint32_t acc = 0;
                 for (uint32_t i = 0; i < d; ++i) {
                     if (drafts[b][i] == target_toks[win_off[b] + i]) {
@@ -9768,7 +10181,7 @@ struct Engine::Impl {
                 fetch_sparse_dist(M_total, V);
             }
             for (uint32_t b = 0; b < B; ++b) {
-                const uint32_t d = uint32_t(drafts[b].size());
+                const uint32_t d = eff_d[b];
                 auto& res = out.results[b];
                 res.drafted = d;
                 res.emitted.reserve(d + 1u);
@@ -9819,7 +10232,7 @@ struct Engine::Impl {
             mtp.has_pending_commit_h2d = false;
 
             for (uint32_t b = 0; b < B; ++b) {
-                const uint32_t d = uint32_t(drafts[b].size());
+                const uint32_t d = eff_d[b];
                 const uint32_t Mb = win_len[b];
                 auto& res = out.results[b];
                 res.drafted = d;
@@ -10108,9 +10521,12 @@ struct Engine::Impl {
             }
             std::fprintf(stderr,
                          "[mtp-prof] B=%u M_tot=%u M_ext=%u mode=%u | draft=%.2f verify=%.2f "
-                         "commit=%.2f ext=%.2f total=%.2f ms | acc=%u/%u em=%u\n",
+                         "(embed=%.2f ple=%.2f launch=%.2f wait=%.2f) commit=%.2f ext=%.2f "
+                         "total=%.2f ms | acc=%u/%u em=%u\n",
                          B, M_total, M_ext, unsigned(graph_sample_mode), ms(mtp_t0, mtp_t_draft),
-                         ms(mtp_t_draft, mtp_t_verify),
+                         ms(mtp_t_draft, mtp_t_verify), ms(mtp_t_draft, mtp_t_vembed),
+                         ms(mtp_t_vembed, mtp_t_vple), ms(mtp_t_vple, mtp_t_vlaunch),
+                         ms(mtp_t_vlaunch, mtp_t_verify),
                          ms(mtp_t_verify, mtp_t_commit), ms(mtp_t_commit, mtp_t_ext),
                          ms(mtp_t0, mtp_t_ext), tot_ac, tot_dr, tot_em);
         }

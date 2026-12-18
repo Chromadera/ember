@@ -919,7 +919,137 @@ k_sparse_stage2(const SampleParams* __restrict__ params, const uint8_t* __restri
     }
 }
 
+// ---------------------------------------------------------------------------
+// sample_sparse_pick(): steps 5-7 + inverse-CDF pick on the device, one
+// workgroup per row. Mirrors spec::finalize_candidates() (candidate order,
+// sequential fp64 sums on lane 0) and spec::sample_categorical_sparse()
+// (ascending token id, sequential fp64 CDF on lane 0). The exp() and the
+// O(n^2 / kBlock) id ranking are the only lane-parallel parts.
+// LDS: fp64 prob [2048] + id [2048] + id-order permutation [2048] + scalars.
+// ---------------------------------------------------------------------------
+constexpr size_t kPickSmemBytes = size_t(kMaxSamplerCandidates) * 8 +
+                                  size_t(kMaxSamplerCandidates) * 4 +
+                                  size_t(kMaxSamplerCandidates) * 2 + 32;
+static_assert(kPickSmemBytes <= 32u * 1024u, "pick LDS <= 32 KiB");
+
+__global__ void __launch_bounds__(kBlock)
+k_sparse_pick(const uint8_t* __restrict__ dist, const SampleParams* __restrict__ params,
+              const double* __restrict__ u01, int32_t* __restrict__ out_tok, uint32_t M,
+              uint32_t V) {
+    extern __shared__ uint8_t smem_raw[];
+    const uint32_t m = blockIdx.x;
+    if (m >= M) return;
+    const SampleParams pa = params[m];
+
+    uint64_t ent_off = 0;
+    for (uint32_t r = 0; r < m; ++r) ent_off += sparse_dist_k_eff(params[r], V);
+    const SparseDistHeader h = reinterpret_cast<const SparseDistHeader*>(dist)[m];
+    const SparseDistEntry* ent =
+        reinterpret_cast<const SparseDistEntry*>(dist + size_t(M) * sizeof(SparseDistHeader)) +
+        ent_off;
+
+    // Greedy row, or a single candidate: a point mass on entry 0.
+    if (h.greedy != 0u || pa.temperature <= 0.0f || h.count <= 1u) {
+        if (threadIdx.x == 0u) out_tok[m] = (h.count > 0u) ? ent[0].id : h.argmax;
+        return;
+    }
+
+    double* sp = reinterpret_cast<double*>(smem_raw);
+    int32_t* sid = reinterpret_cast<int32_t*>(smem_raw + size_t(kMaxSamplerCandidates) * 8);
+    uint16_t* sperm = reinterpret_cast<uint16_t*>(smem_raw + size_t(kMaxSamplerCandidates) * 12);
+    double* s_inv = reinterpret_cast<double*>(smem_raw + size_t(kMaxSamplerCandidates) * 14);
+    uint32_t* s_nk = reinterpret_cast<uint32_t*>(smem_raw + size_t(kMaxSamplerCandidates) * 14 + 8);
+
+    const uint32_t n = h.count < kMaxSamplerCandidates ? h.count : kMaxSamplerCandidates;
+    const double lmax = double(h.lmax);
+    const double inv_total = (h.total > 0.0) ? (1.0 / h.total) : 0.0;
+    for (uint32_t j = threadIdx.x; j < n; j += kBlock) {
+        const SparseDistEntry e = ent[j];
+        sp[j] = exp(double(e.logit) - lmax) * inv_total;
+        sid[j] = e.id;
+    }
+    __syncthreads();
+
+    // Steps 5-6: keep the prefix until min-p fails or the cumulative sum reaches top-p.
+    if (threadIdx.x == 0u) {
+        const double p_max = sp[0];
+        const double min_p_thresh = (pa.min_p > 0.0f) ? (double(pa.min_p) * p_max) : 0.0;
+        double cum = 0.0;
+        double kept_sum = 0.0;
+        uint32_t nk = 0u;
+        for (uint32_t j = 0; j < n; ++j) {
+            const double p = sp[j];
+            if (j > 0u && pa.min_p > 0.0f && p < min_p_thresh) break;
+            ++nk;
+            kept_sum += p;
+            cum += p;
+            if (pa.top_p < 1.0f && cum >= double(pa.top_p)) break;
+        }
+        if (nk == 0u || !(kept_sum > 0.0)) {
+            nk = 1u; // degenerate: point mass on entry 0
+            kept_sum = 1.0;
+        }
+        *s_nk = nk;
+        *s_inv = 1.0 / kept_sum;
+    }
+    __syncthreads();
+    const uint32_t nk = *s_nk;
+    if (nk <= 1u) {
+        if (threadIdx.x == 0u) out_tok[m] = sid[0];
+        return;
+    }
+
+    // Step 7 + ascending-id order: sperm[rank] = candidate index (token ids are unique).
+    const double inv_kept = *s_inv;
+    for (uint32_t j = threadIdx.x; j < nk; j += kBlock) {
+        const int32_t idj = sid[j];
+        uint32_t rank = 0u;
+        for (uint32_t i = 0; i < nk; ++i) rank += (sid[i] < idj) ? 1u : 0u;
+        sperm[rank] = uint16_t(j);
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0u) {
+        double sum = 0.0;
+        for (uint32_t i = 0; i < nk; ++i) {
+            const double p = sp[sperm[i]] * inv_kept;
+            if (p > 0.0) sum += p;
+        }
+        int32_t pick = sid[0];
+        if (sum > 0.0) {
+            const double u = u01[m] * sum;
+            double acc = 0.0;
+            int32_t last_pos = 0;
+            bool found = false;
+            for (uint32_t i = 0; i < nk && !found; ++i) {
+                const uint32_t j = sperm[i];
+                const double p = sp[j] * inv_kept;
+                if (p > 0.0) {
+                    last_pos = sid[j];
+                    acc += p;
+                    if (u < acc) {
+                        pick = sid[j];
+                        found = true;
+                    }
+                }
+            }
+            if (!found) pick = last_pos;
+        }
+        out_tok[m] = pick;
+    }
+}
+
 } // namespace
+
+void sample_sparse_pick(rt::Device&, rt::StreamHandle s, const void* dist, const void* params,
+                        const void* u01, void* out_token, uint32_t M, uint32_t V) {
+    if (M == 0 || V == 0) throw std::runtime_error("sample_sparse_pick: zero dims");
+    hipStream_t hs = static_cast<hipStream_t>(s);
+    const uint32_t gx = embdev::rdna4_wave_pad_x(M, 1u, kBlock);
+    EMBER_LAUNCH(k_sparse_pick, dim3(gx), dim3(kBlock), kPickSmemBytes, hs,
+                 static_cast<const uint8_t*>(dist), static_cast<const SampleParams*>(params),
+                 static_cast<const double*>(u01), static_cast<int32_t*>(out_token), M, V);
+}
 
 void sample_sparse_dist(rt::Device&, rt::StreamHandle s, const void* logits,
                         const void* per_slot_seen, const void* params, const void* row_meta,

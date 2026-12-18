@@ -230,6 +230,19 @@ void sample_sparse_dist(rt::Device& d, rt::StreamHandle s, const void* logits,
                         const void* per_slot_seen, const void* params, const void* row_meta,
                         void* ws, void* out, uint32_t M, uint32_t V);
 
+// On-device draft pick from sample_sparse_dist() output (chained MTP draft): for each of
+// the M rows, runs steps 5-7 of the sampler chain (top-p, min-p, renormalise; fp64, the
+// arithmetic of spec::finalize_candidates) and the ascending-token-id inverse-CDF walk of
+// spec::sample_categorical_sparse with the caller's uniform u01[m] in [0, 1), and writes
+// the picked token to out_token[m]. Greedy rows (temperature <= 0) pick entry 0.
+// The host still owns the distribution: it rebuilds q from the same sample_sparse_dist
+// bytes and re-derives the pick with the same uniform, so a device/host libm difference
+// can only ever shorten a draft, never change what is emitted.
+// dist: the `out` buffer of sample_sparse_dist(M, V); params: [M] SampleParams (device);
+// u01: [M] fp64 (device); out_token: [M] int32. Capture-safe.
+void sample_sparse_pick(rt::Device& d, rt::StreamHandle s, const void* dist, const void* params,
+                        const void* u01, void* out_token, uint32_t M, uint32_t V);
+
 // ---------------------------------------------------------------------------
 // PLE GPU layer (kernels_ple.hip). HF Qwen4ExpTextPLELayer:
 //   e    = 16 gathered n-gram rows (fp32, produced host-side by PleHasher

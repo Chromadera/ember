@@ -141,6 +141,7 @@ Measured on **2026-12-15** on an **AMD Radeon RX 7900 XTX** (24 GB, RDNA 3 `gfx1
 | `EMBER_API_KEY` | unset | Bearer / `x-api-key` secret for `ember-server` (preferred over `--api-key` argv) |
 | `EMBER_HEAD_SCREEN` | `1` | 2-bit screened LM head (`0` to disable) |
 | `EMBER_HYBRID_DOORBELL` | `1` | Mapped GPU↔CPU doorbell for hybrid `hipGraph` capture (`0` to disable) |
+| `EMBER_MTP_CHAIN` | `2` | Chained MTP round with `--mtp-draft-vocab`: all draft steps in one graph (`1`), plus early verify layers (`2`); `0` = per-step draft loop |
 | `EMBER_ELASTIC_VISION` | auto | Force elastic on-demand vision VRAM (`1`) or disable (`0`) |
 | `EMBER_ELASTIC_PREFILL` | `0` | Opt-in elastic prefill slab borrowing (`1` to enable) |
 | `EMBER_PLE_IO` | `auto` | N-gram PLE table I/O backend (`auto`, `uring`, `mmap`) |
